@@ -1296,9 +1296,13 @@ class CuratorOrchestrator:
             return "embedded"
         if mode == "qbittorrent":
             return "qbittorrent"
-        # 'auto': use qBittorrent if reachable or installed, otherwise seamlessly use Embedded Engine!
+        # 'auto': ALWAYS prefer our zero-config in-process libtorrent engine (no qBittorrent WebUI setup needed,
+        # no unexpected qBittorrent window popup, and socket-level VPN binding!).
+        # Only fall back to qBittorrent in 'auto' mode if libtorrent is unavailable AND qB WebUI is already reachable.
+        if getattr(self.embedded_engine, "engine_backend", "") == "libtorrent":
+            return "embedded"
         qb = QBittorrentClient(cfg.qbittorrent)
-        if await qb.is_reachable() or find_qbittorrent_executable(cfg.qbittorrent.executable_path):
+        if await qb.is_reachable():
             return "qbittorrent"
         return "embedded"
 

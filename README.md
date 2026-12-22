@@ -8,7 +8,7 @@ Aplicativo desktop/web local para Windows que descobre filmes e séries bem aval
 
 Não precisa instalar Python, qBittorrent nem configurar nada avançado:
 
-1. Acesse a página de [**Releases**](https://github.com/lfduduch/plex-curator/releases/latest) e baixe **`PlexCurator-Setup-v1.2.1.exe`**.
+1. Acesse a página de [**Releases**](https://github.com/lfduduch/plex-curator/releases/latest) e baixe **`PlexCurator-Setup-v1.2.2.exe`**.
 2. Execute o instalador (não exige permissão de Administrador — instala em `%LOCALAPPDATA%\Programs\PlexCurator`).
 3. Na primeira abertura, clique em **Entrar com Plex (1 clique)** para conectar sua conta e bibliotecas automaticamente.
 4. O aplicativo fica disponível discretamente no **ícone da bandeja do Windows** (ao lado do relógio) e verifica atualizações automaticamente.

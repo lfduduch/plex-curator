@@ -175,3 +175,19 @@ def test_plex_local_https_and_plex_direct_fallback_extraction():
     assert "https://192.168.1.50:32400" in fallbacks
     assert "http://127.0.0.1:32400" in fallbacks
     assert "https://127.0.0.1:32400" in fallbacks
+
+
+def test_auto_engine_prefers_embedded_libtorrent_over_installed_qbittorrent(tmp_path: Path):
+    """In 'auto' mode, always prefer zero-config libtorrent over launching an unconfigured qBittorrent.exe."""
+    from backend.config import ConfigStore
+    from backend.database import Database
+    from backend.orchestrator import CuratorOrchestrator
+
+    cfg_store = ConfigStore(config_path=tmp_path / "cfg.json")
+    cfg = cfg_store.get()
+    cfg.qbittorrent.engine = "auto"
+    cfg_store.save(cfg)
+    db = Database(db_path=tmp_path / "test.db")
+    orch = CuratorOrchestrator(cfg_store, db)
+    if getattr(orch.embedded_engine, "engine_backend", "") == "libtorrent":
+        assert asyncio.run(orch.resolve_download_engine()) == "embedded"
