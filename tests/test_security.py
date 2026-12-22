@@ -159,3 +159,19 @@ def test_safe_delete_rejects_non_media_and_outside_library(tmp_path: Path):
 
     assert safe_delete_media_file(str(inside_mkv), [str(lib)]) is True
     assert not inside_mkv.exists()
+
+
+def test_plex_local_https_and_plex_direct_fallback_extraction():
+    from backend.plex_oauth import extract_plex_fallback_urls, is_local_https_url
+
+    assert is_local_https_url("https://127.0.0.1:32400")
+    assert is_local_https_url("https://192.168.1.50:32400")
+    assert not is_local_https_url("http://127.0.0.1:32400")
+    assert not is_local_https_url("https://discover.provider.plex.tv")
+
+    # *.plex.direct URL blocked by router DNS rebinding should yield raw LAN IP + localhost fallbacks
+    fallbacks = extract_plex_fallback_urls("https://192-168-1-50.abcdef123456.plex.direct:32400")
+    assert "http://192.168.1.50:32400" in fallbacks
+    assert "https://192.168.1.50:32400" in fallbacks
+    assert "http://127.0.0.1:32400" in fallbacks
+    assert "https://127.0.0.1:32400" in fallbacks

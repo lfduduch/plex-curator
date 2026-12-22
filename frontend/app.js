@@ -760,6 +760,19 @@ function renderHome() {
 
   const sections = [];
 
+  if (data.plex_server_offline) {
+    sections.push(`
+      <div class="alert-strip" style="margin-bottom:8px;">
+        <div>
+          <strong>📡 Servidor Plex Media Server offline ou inacessível</strong>
+          <div class="muted" style="font-size:12px; margin-top:2px;">
+            Você pode navegar normalmente pelo catálogo, mas abra o Plex Media Server no PC e clique em Reconectar para carregar sua biblioteca e baixar.
+          </div>
+        </div>
+        <button type="button" class="btn btn-sm btn-primary" data-rediscover-plex="1">🔄 Reconectar Plex</button>
+      </div>`);
+  }
+
   // 1. Compact 1-row "O que você está assistindo" (Ref #1 — 16:9 landscape with thin progress bar)
   const cwItems = data.continue_and_recent || [];
   if (cwItems.length) {
@@ -1176,9 +1189,13 @@ async function loadLibrary(forceScan = false) {
     }
   }
   try {
+    state.libraryError = null;
     const [showsRes, storageRes] = await Promise.all([
       api("/api/shows"),
-      api("/api/library/storage").catch(() => null),
+      api("/api/library/storage").catch((err) => {
+        state.libraryError = err?.message || "Não foi possível conectar ao servidor Plex.";
+        return null;
+      }),
     ]);
     state.shows = showsRes.shows || [];
     state.storage = storageRes;
@@ -1273,7 +1290,26 @@ function renderLibrary() {
   }
 
   if (!st) {
-    storageBox.innerHTML = `<div class="empty-state">Conecte seu Plex nos Ajustes (⚙) para gerenciar seus arquivos locais.</div>`;
+    if (state.status?.configured?.plex || state.libraryError) {
+      const errTxt =
+        state.libraryError ||
+        "Não foi possível conectar ao Plex Media Server. Verifique se ele está aberto neste computador.";
+      storageBox.innerHTML = `
+        <div class="empty-state" style="max-width:640px; margin:20px auto; text-align:center;">
+          <div style="font-size:28px; margin-bottom:8px;">📡</div>
+          <strong style="display:block; font-size:15px; margin-bottom:6px;">Plex Media Server não encontrado no endereço configurado</strong>
+          <div class="muted" style="font-size:13px; margin-bottom:14px;">${esc(errTxt)}</div>
+          <div class="muted" style="font-size:12px; margin-bottom:16px;">
+            Dica: certifique-se de que o <strong>Plex Media Server</strong> está instalado e rodando no computador (ícone ao lado do relógio do Windows).
+          </div>
+          <div class="row gap-sm wrap" style="justify-content:center;">
+            <button type="button" class="btn btn-primary" data-rediscover-plex="1">🔄 Reconectar Plex Automaticamente</button>
+            <button type="button" class="btn btn-secondary" data-nav="settings">⚙ Abrir Ajustes</button>
+          </div>
+        </div>`;
+    } else {
+      storageBox.innerHTML = `<div class="empty-state">Conecte seu Plex nos Ajustes (⚙) para gerenciar seus arquivos locais.</div>`;
+    }
     return;
   }
 
@@ -2240,11 +2276,22 @@ async function startPlexOAuth(statusTargetId = null) {
         const poll = await api(`/api/plex/oauth/poll/${res.pin_id}`);
         if (poll.authorized) {
           clearInterval(state.oauthTimer);
-          toast(`✓ Conectado ao Plex "${poll.server_name}"!`);
-          if (statusEl) statusEl.textContent = `✓ Conectado a ${poll.server_name}`;
+          if (poll.reachable) {
+            toast(`✓ Conectado ao Plex "${poll.server_name}"!`);
+            if (statusEl) statusEl.textContent = `✓ Conectado a ${poll.server_name} (${poll.server_url})`;
+          } else {
+            toast(
+              `Conta Plex conectada, mas o servidor "${poll.server_name}" não respondeu. Verifique se o Plex Media Server está aberto.`,
+              "err"
+            );
+            if (statusEl) {
+              statusEl.textContent = `⚠ Conta conectada, mas o Plex Media Server não respondeu em ${poll.server_url}. Abra o Plex Media Server e clique em Reconectar.`;
+            }
+          }
           await loadStatus();
           await loadConfig();
           loadHome(true);
+          loadLibrary(true);
         }
       } catch {
         // continue polling
@@ -2646,6 +2693,30 @@ document.addEventListener("click", async (e) => {
   const rmSim = e.target.closest("button[data-remove-sim-row]");
   if (rmSim) {
     rmSim.parentElement?.remove();
+    return;
+  }
+
+  // 18b. Re-discover reachable Plex Media Server automatically
+  const redirPlex = e.target.closest("button[data-rediscover-plex]");
+  if (redirPlex) {
+    const orig = redirPlex.textContent;
+    redirPlex.disabled = true;
+    redirPlex.textContent = "⏳ Procurando Plex...";
+    try {
+      const r = await api("/api/plex/rediscover", { method: "POST" });
+      toast(r.message, r.ok ? "ok" : "err");
+      await loadStatus();
+      await loadConfig();
+      if (r.ok) {
+        loadHome(true);
+        loadLibrary(true);
+      }
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      redirPlex.disabled = false;
+      redirPlex.textContent = orig;
+    }
     return;
   }
 

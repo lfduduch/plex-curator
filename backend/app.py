@@ -24,7 +24,7 @@ from backend.discover_client import HomeDiscoverService
 from backend.models import EpisodeNeed, TorrentCandidate
 from backend.orchestrator import CuratorOrchestrator, VpnRequiredError
 from backend.plex_client import PlexClient
-from backend.plex_oauth import PlexOAuthClient
+from backend.plex_oauth import PlexOAuthClient, is_local_https_url
 from backend.qbittorrent_client import QBittorrentClient, is_valid_qbittorrent_executable
 from backend.release_parser import parse_release_title
 from backend.scorer import rank_candidates
@@ -423,10 +423,76 @@ async def autodetect_config():
     return {"config": _mask_config(saved), "report": report}
 
 
+async def _try_heal_plex_connection(cfg: AppConfig) -> AppConfig:
+    """
+    If the saved Plex URL fails to connect (e.g. *.plex.direct blocked by router DNS rebinding
+    or Plex switched to HTTPS/new LAN IP), re-discover the working server URL via plex.tv/resources
+    and persist it automatically so the user's library loads cleanly!
+    """
+    if not cfg.plex.token.strip():
+        return cfg
+    try:
+        info = await plex_oauth.discover_best_server(cfg.plex.token.strip(), "plex-curator-heal")
+        if info.get("reachable") and info.get("url"):
+            new_url = str(info["url"]).rstrip("/")
+            new_tok = str(info.get("token") or cfg.plex.token).strip()
+            if new_url != cfg.plex.url.rstrip("/") or new_tok != cfg.plex.token.strip():
+                cfg.plex.url = new_url
+                cfg.plex.token = new_tok
+                config_store.save(cfg)
+                home_service.invalidate_cache()
+                db.log("info", "plex", f"Conexão Plex reparada automaticamente para {new_url} ({info.get('name')}).")
+    except Exception:
+        pass
+    return config_store.get()
+
+
 @app.post("/api/test/plex")
 async def test_plex():
     cfg = config_store.get()
-    return (await PlexClient(cfg.plex).test_connection()).model_dump()
+    res = await PlexClient(cfg.plex).test_connection()
+    if not res.ok and cfg.plex.token.strip():
+        healed = await _try_heal_plex_connection(cfg)
+        res = await PlexClient(healed.plex).test_connection()
+    return res.model_dump()
+
+
+@app.post("/api/plex/rediscover")
+async def rediscover_plex_server():
+    """Actively re-probe localhost (HTTP/HTTPS), LAN IPs and plex.tv/resources to fix Plex connectivity."""
+    cfg = config_store.get()
+    if not cfg.plex.token.strip():
+        raise HTTPException(status_code=400, detail="Faça login na sua conta Plex primeiro.")
+    info = await plex_oauth.discover_best_server(cfg.plex.token.strip(), "plex-curator-rediscover")
+    if info.get("reachable") and info.get("url"):
+        cfg.plex.url = str(info["url"]).rstrip("/")
+        if info.get("token"):
+            cfg.plex.token = str(info["token"]).strip()
+        config_store.save(cfg)
+        home_service.invalidate_cache()
+        try:
+            await orchestrator.refresh_disks()
+            await orchestrator.scan_plex_shows()
+        except Exception:
+            pass
+        db.log("info", "plex", f"Servidor Plex reconectado em {cfg.plex.url} ({info.get('name')}).")
+        return {
+            "ok": True,
+            "reachable": True,
+            "server_name": info.get("name"),
+            "server_url": cfg.plex.url,
+            "message": f"Conectado ao servidor Plex '{info.get('name')}' em {cfg.plex.url}!",
+        }
+    return {
+        "ok": False,
+        "reachable": False,
+        "server_name": info.get("name"),
+        "server_url": info.get("url") or cfg.plex.url,
+        "message": (
+            "Não encontramos um Plex Media Server respondendo neste computador ou rede. "
+            "Verifique se o Plex Media Server está instalado e aberto (ícone ao lado do relógio)."
+        ),
+    }
 
 
 @app.post("/api/test/indexer")
@@ -465,9 +531,23 @@ async def poll_plex_oauth(pin_id: int):
             cfg.plex.url = res["server_url"]
             config_store.save(cfg)
             home_service.invalidate_cache()
-            db.log("info", "plex", f"Conectado via login Plex OAuth ao servidor '{res.get('server_name')}'.")
+            reachable = bool(res.get("reachable", False))
+            if reachable:
+                async def _post_oauth_warm() -> None:
+                    try:
+                        await orchestrator.refresh_disks()
+                        await orchestrator.scan_plex_shows()
+                    except Exception:
+                        pass
+                asyncio.create_task(_post_oauth_warm())
+            db.log(
+                "info",
+                "plex",
+                f"Conectado via login Plex OAuth ao servidor '{res.get('server_name')}' ({res.get('server_url')}, online={reachable}).",
+            )
             return {
                 "authorized": True,
+                "reachable": reachable,
                 "server_name": res.get("server_name"),
                 "server_url": res.get("server_url"),
             }
@@ -1123,7 +1203,7 @@ async def proxy_plex_image(
         "X-Plex-Token": cfg.plex.token.strip(),
     }
     try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
+        async with httpx.AsyncClient(timeout=12.0, verify=not is_local_https_url(cfg.plex.url)) as client:
             r = await client.get(url, params=params)
             if r.status_code != 200:
                 r = await client.get(
@@ -1277,9 +1357,20 @@ async def get_library_storage():
     if not cfg.plex.token.strip():
         raise HTTPException(status_code=400, detail="Plex não configurado.")
     try:
-        return await PlexClient(cfg.plex).get_library_storage_inventory()
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        client = PlexClient(cfg.plex)
+        inv = await client.get_library_storage_inventory()
+        if client.base_url != cfg.plex.url.rstrip("/"):
+            cfg.plex.url = client.base_url
+            config_store.save(cfg)
+        return inv
+    except Exception as first_exc:
+        healed = await _try_heal_plex_connection(cfg)
+        if healed.plex.url.rstrip("/") != cfg.plex.url.rstrip("/") or healed.plex.token != cfg.plex.token:
+            try:
+                return await PlexClient(healed.plex).get_library_storage_inventory()
+            except Exception as exc2:
+                raise HTTPException(status_code=400, detail=str(exc2))
+        raise HTTPException(status_code=400, detail=str(first_exc))
 
 
 class LibraryDeleteRequest(BaseModel):

@@ -6,6 +6,7 @@ import httpx
 
 from backend.config import PlexSettings
 from backend.models import ConnectionTestResult, HDRType, PlexMediaQuality
+from backend.plex_oauth import extract_plex_fallback_urls, is_local_https_url
 from backend.release_parser import parse_release_title
 
 
@@ -71,10 +72,20 @@ def _detect_plex_media_hdr(video_stream: dict, file_path: str) -> tuple[HDRType,
 
 
 _SHARED_PLEX_CLIENT: Optional[httpx.AsyncClient] = None
+_SHARED_PLEX_LOCAL_HTTPS_CLIENT: Optional[httpx.AsyncClient] = None
 
 
-def _get_plex_http_client() -> httpx.AsyncClient:
-    global _SHARED_PLEX_CLIENT
+def _get_plex_http_client(url: str = "") -> httpx.AsyncClient:
+    global _SHARED_PLEX_CLIENT, _SHARED_PLEX_LOCAL_HTTPS_CLIENT
+    if is_local_https_url(url):
+        if _SHARED_PLEX_LOCAL_HTTPS_CLIENT is None or _SHARED_PLEX_LOCAL_HTTPS_CLIENT.is_closed:
+            _SHARED_PLEX_LOCAL_HTTPS_CLIENT = httpx.AsyncClient(
+                timeout=httpx.Timeout(20.0, connect=4.0),
+                follow_redirects=True,
+                verify=False,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+        return _SHARED_PLEX_LOCAL_HTTPS_CLIENT
     if _SHARED_PLEX_CLIENT is None or _SHARED_PLEX_CLIENT.is_closed:
         _SHARED_PLEX_CLIENT = httpx.AsyncClient(
             timeout=httpx.Timeout(20.0, connect=4.0),
@@ -100,14 +111,34 @@ class PlexClient:
     async def _get_json(self, path: str, params: dict | None = None) -> dict:
         if not self.settings.token.strip():
             raise ValueError("Token do Plex não configurado")
-        client = _get_plex_http_client()
-        resp = await client.get(
-            f"{self.base_url}{path}",
-            headers=self._headers(),
-            params=params,
-        )
-        resp.raise_for_status()
-        return resp.json()
+        try:
+            client = _get_plex_http_client(self.base_url)
+            resp = await client.get(
+                f"{self.base_url}{path}",
+                headers=self._headers(),
+                params=params,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as first_exc:
+            # Auto-fallback for local HTTPS or *.plex.direct DNS-rebinding failures
+            for alt_url in extract_plex_fallback_urls(self.base_url):
+                try:
+                    alt_client = _get_plex_http_client(alt_url)
+                    resp = await alt_client.get(
+                        f"{alt_url}{path}",
+                        headers=self._headers(),
+                        params=params,
+                    )
+                    if resp.status_code == 200:
+                        self.base_url = alt_url
+                        return resp.json()
+                except Exception:
+                    continue
+            raise ConnectionError(
+                f"Não foi possível conectar ao Plex Media Server em {self.base_url}. "
+                "Verifique se o Plex Media Server está aberto neste computador."
+            ) from first_exc
 
     async def test_connection(self) -> ConnectionTestResult:
         try:

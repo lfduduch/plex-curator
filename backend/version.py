@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Plex Curator"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 DEFAULT_GITHUB_REPO = "lfduduch/plex-curator"
 
 

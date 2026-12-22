@@ -10,6 +10,7 @@ from typing import Any, Optional
 import httpx
 
 from backend.config import PlexSettings
+from backend.plex_oauth import extract_plex_fallback_urls, is_local_https_url
 
 # Map PT-BR and English Plex library genre names -> Plex Discover category slugs
 _GENRE_TO_SLUG: dict[str, tuple[str, str]] = {
@@ -639,6 +640,8 @@ class HomeDiscoverService:
 
         payload = {
             "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "plex_server_offline": bool(profile.get("plex_server_offline")),
+            "plex_server_error": profile.get("plex_server_error"),
             "taste_profile": {
                 "total_movies": profile["total_movies"],
                 "total_shows": profile["total_shows"],
@@ -1232,8 +1235,64 @@ class HomeDiscoverService:
     async def _build_local_profile(
         self, client: httpx.AsyncClient, base_url: str
     ) -> dict[str, Any]:
-        sections_resp = await client.get(f"{base_url}/library/sections")
-        sections_resp.raise_for_status()
+        # Probe configured base_url + local HTTP/HTTPS & raw LAN fallbacks so a broken *.plex.direct
+        # DNS entry or local HTTPS cert never crashes Home / Explorar!
+        candidate_urls = [base_url, *extract_plex_fallback_urls(base_url)]
+        sections_resp: Optional[httpx.Response] = None
+        working_url = base_url
+        last_err: Optional[str] = None
+        headers = dict(client.headers)
+
+        local_client: Optional[httpx.AsyncClient] = None
+        for cand_url in candidate_urls:
+            try:
+                tmp_c = httpx.AsyncClient(
+                    timeout=httpx.Timeout(8.0, connect=3.5),
+                    headers=headers,
+                    verify=not is_local_https_url(cand_url),
+                    follow_redirects=True,
+                )
+                try:
+                    resp = await tmp_c.get(f"{cand_url}/library/sections")
+                    if resp.status_code == 200:
+                        sections_resp = resp
+                        working_url = cand_url
+                        local_client = tmp_c
+                        break
+                    last_err = f"HTTP {resp.status_code} em {cand_url}"
+                except Exception as exc:
+                    last_err = str(exc)
+                await tmp_c.aclose()
+            except Exception as exc:
+                last_err = str(exc)
+
+        if sections_resp is None or local_client is None:
+            # Graceful fallback: keep Home, Explorar, Trending, Top 10 & Upcoming 100% functional
+            # even when the user's local Plex Media Server is offline or unreachable!
+            return {
+                "owned_guids": set(),
+                "owned_titles": set(),
+                "top_genres": [],
+                "seed_items": [],
+                "all_seed_items": [],
+                "continue_and_recent": [],
+                "owned_library_recent": [],
+                "total_movies": 0,
+                "total_shows": 0,
+                "watched_movies": 0,
+                "watched_shows": 0,
+                "plex_server_offline": True,
+                "plex_server_error": last_err or f"Plex Media Server não respondeu em {base_url}.",
+            }
+
+        try:
+            return await self._read_local_profile_sections(local_client, working_url, sections_resp)
+        finally:
+            await local_client.aclose()
+
+    async def _read_local_profile_sections(
+        self, client: httpx.AsyncClient, base_url: str, sections_resp: httpx.Response
+    ) -> dict[str, Any]:
         sections = sections_resp.json().get("MediaContainer", {}).get("Directory", []) or []
 
         owned_guids: set[str] = set()
