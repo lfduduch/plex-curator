@@ -1,0 +1,8 @@
+fastapi>=0.115.0
+uvicorn>=0.32.0
+httpx>=0.28.0
+pystray>=0.19.5
+pillow>=10.0.0
+pyinstaller>=6.10.0
+pytest>=8.3.0
+libtorrent>=2.0.10; python_version < "3.14"

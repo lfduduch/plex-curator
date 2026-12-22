@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Plex Curator — Curadoria 4K HDR para Plex</title>
+  <link rel="stylesheet" href="/static/styles.css?v=36" />
+</head>
+<body>
+  <!-- Overlaid Translucent Cinema Topbar (Ref #1 + #2) -->
+  <header class="topnav" id="main-topnav">
+    <div class="topnav-left">
+      <button type="button" class="brand-btn" data-nav="home">
+        <div class="brand-mark">▶</div>
+        <div class="brand-name">Plex<span>Curator</span></div>
+      </button>
+
+      <nav class="nav-links" aria-label="Navegação principal">
+        <button type="button" class="nav-link active" data-nav="home">Home</button>
+        <button type="button" class="nav-link" data-nav="explore">Explorar</button>
+        <button type="button" class="nav-link" data-nav="library">
+          Biblioteca
+          <span class="nav-badge zero" id="badge-library">0</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="topnav-right">
+      <button type="button" class="search-trigger" id="btn-open-spotlight" title="Pesquisar filmes, séries e seu Plex (Ctrl+K)">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <span>Pesquisar...</span>
+        <span class="kbd">Ctrl K</span>
+      </button>
+
+      <button type="button" class="activity-btn" id="btn-open-downloads" title="Ver downloads e atividade ao vivo">
+        <span class="pulse-dot hidden" id="top-dl-dot"></span>
+        <span>⬇</span>
+        <span id="top-dl-label">Downloads</span>
+      </button>
+
+      <button type="button" class="icon-nav-btn" id="btn-nav-inbox" data-nav="inbox" title="Notificações e Limpeza Inteligente" aria-label="Notificações">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        <span class="notif-dot zero" id="badge-inbox">0</span>
+      </button>
+
+      <button type="button" class="icon-nav-btn" id="btn-nav-settings" data-nav="settings" title="Ajustes e Conexões" aria-label="Ajustes">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <main>
+    <!-- ==================== TAB 1: HOME (FULL-BLEED HERO + CURATED RAILS) ==================== -->
+    <section class="tab-panel active" id="tab-home">
+      <div id="home-hero-container"></div>
+
+      <div class="home-alerts-wrap">
+        <div id="update-banner" class="alert-strip green hidden">
+          <div>
+            <strong id="update-banner-title">🚀 Nova versão disponível</strong>
+            <div class="muted" id="update-banner-desc" style="font-size:12px; margin-top:2px;"></div>
+          </div>
+          <div class="row gap-sm">
+            <a id="update-banner-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-secondary">Novidades</a>
+            <button type="button" class="btn btn-sm btn-success" id="btn-apply-update">⬇ Atualizar Agora</button>
+          </div>
+        </div>
+
+        <div id="inbox-alert-banner" class="alert-strip hidden">
+          <div>
+            <strong id="inbox-alert-title">🔔 Itens prontos para revisão</strong>
+            <div class="muted" id="inbox-alert-desc" style="font-size:12px; margin-top:2px;"></div>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" data-nav="inbox">Ver Notificações</button>
+        </div>
+      </div>
+
+      <div class="page-inner">
+        <div id="home-shelves" class="stack-lg">
+          <div class="empty-state">Carregando lançamentos, Top 10 e seu perfil Plex...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: EXPLORAR (REF #5 FILTERS + INFINITE SCROLL) ==================== -->
+    <section class="tab-panel" id="tab-explore">
+      <div class="page-inner with-nav-offset">
+        <div class="explore-header-bar">
+          <div class="explore-collection-tabs" id="explore-collection-tabs">
+            <button type="button" class="col-tab active" data-ecoll="recommended">✨ Para Você</button>
+            <button type="button" class="col-tab" data-ecoll="trending">🔥 Em Alta Agora</button>
+            <button type="button" class="col-tab" data-ecoll="must_watch">🏆 Imperdíveis de Todos os Tempos</button>
+          </div>
+
+          <div class="row gap-sm">
+            <div class="segmented" id="explore-type-filter">
+              <button type="button" class="seg-btn active" data-filter="all">Tudo</button>
+              <button type="button" class="seg-btn" data-filter="movie">Filmes</button>
+              <button type="button" class="seg-btn" data-filter="show">Séries</button>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-refresh-explore" title="Atualizar catálogo">↻</button>
+          </div>
+        </div>
+
+        <!-- Horizontal Genre Pill Filter Bar (Ref #5) -->
+        <div class="genre-pills-bar" id="explore-genre-bar"></div>
+
+        <!-- Sort + Minimum Critic Rating Slider Bar (Ref #5) -->
+        <div class="sort-rating-bar">
+          <div class="sort-group" id="explore-sort-bar">
+            <span class="sort-label">Ordenar por:</span>
+            <button type="button" class="sort-pill active" data-esort="recommended">Relevância</button>
+            <button type="button" class="sort-pill" data-esort="latest">Mais Recentes</button>
+            <button type="button" class="sort-pill" data-esort="year">Ano</button>
+            <button type="button" class="sort-pill" data-esort="alpha">A–Z</button>
+            <button type="button" class="sort-pill" data-esort="rating">Nota da Crítica</button>
+            <button type="button" class="sort-pill" data-esort="trending">Tendência</button>
+          </div>
+
+          <div class="rating-slider-wrap">
+            <span style="color:#f5c518; font-size:16px;">★</span>
+            <span class="muted" style="font-size:12px;">Nota mínima:</span>
+            <input type="range" id="explore-min-rating" min="0" max="8.5" step="0.5" value="0" />
+            <span id="explore-min-rating-label" style="min-width:44px; text-align:right; color:#fde047;">Todas</span>
+          </div>
+        </div>
+
+        <div class="row gap-sm wrap" id="explore-profile-pills" style="margin-bottom:16px;"></div>
+
+        <div id="explore-grid" class="poster-grid"></div>
+
+        <div id="explore-sentinel" class="infinite-footer">
+          <div id="explore-loader" class="infinite-loader hidden">
+            <span class="spinner"></span>
+            <span>Carregando mais títulos do catálogo...</span>
+          </div>
+          <div id="explore-footer-meta" class="muted" style="font-size:12.5px;"></div>
+          <button type="button" class="btn btn-sm btn-secondary hidden" id="btn-explore-more">Carregar mais</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: BIBLIOTECA ==================== -->
+    <section class="tab-panel" id="tab-library">
+      <div class="page-inner with-nav-offset">
+        <div class="row between wrap gap-md" style="margin-bottom:20px;">
+          <div>
+            <h2 style="margin:0; font-size:26px; font-weight:800; letter-spacing:-0.5px;">Minha Biblioteca</h2>
+            <div class="muted" id="library-summary-line" style="font-size:13px; margin-top:4px;">
+              Séries que você está acompanhando e tudo o que está salvo nos discos do seu Plex.
+            </div>
+          </div>
+          <div class="row gap-sm wrap">
+            <div class="segmented" id="library-scope-filter">
+              <button type="button" class="seg-btn active" data-lfilter="all">Tudo</button>
+              <button type="button" class="seg-btn" data-lfilter="watching">Assistindo</button>
+              <button type="button" class="seg-btn" data-lfilter="show">Séries</button>
+              <button type="button" class="seg-btn" data-lfilter="movie">Filmes</button>
+            </div>
+            <input type="text" id="library-filter-input" placeholder="Filtrar biblioteca..." style="width:210px;" />
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-refresh-library">↻ Sincronizar Plex</button>
+          </div>
+        </div>
+
+        <div id="library-watching-section" class="stack" style="margin-bottom:28px;"></div>
+        <div id="library-storage-section" class="stack-lg">
+          <div class="empty-state">Carregando sua biblioteca do Plex...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: NOTIFICAÇÕES & LIMPEZA (BELL ICON) ==================== -->
+    <section class="tab-panel" id="tab-inbox">
+      <div class="page-inner with-nav-offset">
+        <div class="row between wrap gap-md" style="margin-bottom:22px;">
+          <div>
+            <h2 style="margin:0; font-size:26px; font-weight:800; letter-spacing:-0.5px;">Notificações &amp; Limpeza</h2>
+            <div class="muted" id="inbox-schedule-line" style="font-size:13px; margin-top:4px;">
+              Sugestões de espaço para liberar (+2 dias após assistir), alertas de disco e automações do Buffer +2.
+            </div>
+          </div>
+          <div class="row gap-sm">
+            <button type="button" class="btn btn-primary" id="btn-run-maintenance">⚡ Verificar Agora</button>
+          </div>
+        </div>
+
+        <div id="inbox-disk-alerts" class="stack" style="margin-bottom:20px;"></div>
+
+        <div style="margin-bottom:28px;">
+          <div class="shelf-header">
+            <h3 class="shelf-title">🧹 Assistidos há +2 dias (Prontos para Liberar Espaço)</h3>
+            <span class="shelf-sub" id="inbox-cleanup-count"></span>
+          </div>
+          <div id="inbox-cleanup-list" class="stack">
+            <div class="empty-state">Tudo limpo! Nenhum episódio ou filme aguardando confirmação.</div>
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3>📺 Séries com Buffer Automático (+2 eps)</h3>
+            </div>
+            <div id="inbox-tracked-list" class="stack">
+              <div class="muted" style="font-size:13px;">Comece uma série pelo Home ou Explorar para ativar o buffer inteligente.</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>⚡ Atividade Recente</h3>
+            </div>
+            <div id="inbox-events-list" class="stack">
+              <div class="muted" style="font-size:13px;">Sem eventos recentes.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: AJUSTES (GEAR ICON) ==================== -->
+    <section class="tab-panel" id="tab-settings">
+      <div class="page-inner with-nav-offset">
+        <div class="row between wrap gap-md" style="margin-bottom:22px;">
+          <div>
+            <h2 style="margin:0; font-size:26px; font-weight:800; letter-spacing:-0.5px;">Ajustes</h2>
+            <div class="muted" style="font-size:13px; margin-top:4px;">
+              Personalize qualidade, compatibilidade com TV Samsung, VPN e automação.
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary" id="btn-open-wizard">✨ Assistente Inicial</button>
+        </div>
+
+        <div class="stack-lg">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>🎬 Perfil de Qualidade &amp; TV</h3>
+                <div class="muted" style="font-size:12.5px; margin-top:3px;">Escolha o equilíbrio ideal entre qualidade de cinema e espaço em disco.</div>
+              </div>
+            </div>
+            <div class="preset-grid" id="quality-preset-grid">
+              <button type="button" class="preset-card" data-preset="samsung_4k_hdr">
+                <div class="preset-card-title">⭐ 4K HDR Balanceado (TV Samsung)</div>
+                <div class="preset-card-desc">Prioriza 2160p HDR10 / HDR10+ / Híbrido, bloqueia DoVi-Only, evita Remux gigante e áudio dublado extra.</div>
+              </button>
+              <button type="button" class="preset-card" data-preset="full_hd">
+                <div class="preset-card-title">🪶 1080p Leve &amp; Rápido</div>
+                <div class="preset-card-desc">Ideal para economizar disco e baixar mais rápido mantendo ótima nitidez em Full HD.</div>
+              </button>
+              <button type="button" class="preset-card" data-preset="max_quality">
+                <div class="preset-card-title">💎 Qualidade Máxima (4K Remux)</div>
+                <div class="preset-card-desc">Sem penalidade para arquivos grandes 4K BluRay Remux quando houver espaço livre.</div>
+              </button>
+            </div>
+            <div class="toggle-row" style="margin-top:12px;">
+              <div>
+                <strong>Proteção TV Samsung (bloquear Dolby Vision exclusivo)</strong>
+                <div class="muted" style="font-size:12px;">Permite híbridos HDR + DoVi (fallback HDR10), bloqueia arquivos apenas DoVi.</div>
+              </div>
+              <input type="checkbox" id="quick-samsung-tv" />
+            </div>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h3>🔗 Plex Media Server</h3>
+                <span class="pill pill-muted" id="quick-plex-status">Verificando...</span>
+              </div>
+              <p class="muted" style="font-size:13px; margin:0 0 14px;">
+                Conecte sua conta Plex em 1 clique para sincronizar bibliotecas, histórico e recomendações.
+              </p>
+              <div class="row gap-sm wrap">
+                <button type="button" class="btn btn-primary" id="btn-plex-oauth">🔐 Entrar com Plex</button>
+                <button type="button" class="btn btn-secondary" id="btn-autodetect">⚡ Auto-Detectar PC</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>⬇ Motor de Download &amp; Segurança</h3>
+                <div class="row gap-xs">
+                  <span class="pill pill-muted" id="quick-vpn-status">VPN...</span>
+                  <span class="pill pill-blue" id="quick-engine-status">Motor Embutido</span>
+                </div>
+              </div>
+              <label class="field" style="margin-bottom:12px;">
+                Motor de Download
+                <select id="quick-engine-select">
+                  <option value="auto">Automático (usa libtorrent embutido ou qBittorrent)</option>
+                  <option value="embedded">Motor Embutido (libtorrent · TCP+uTP · trava VPN)</option>
+                  <option value="qbittorrent">qBittorrent (WebUI externa)</option>
+                </select>
+              </label>
+              <div class="toggle-row">
+                <div>
+                  <strong>🔒 Exigir VPN conectada para baixar</strong>
+                  <div class="muted" style="font-size:12px;">Vincula os sockets à interface da VPN e pausa automaticamente se cair.</div>
+                </div>
+                <input type="checkbox" id="quick-require-vpn" checked />
+              </div>
+              <div class="toggle-row">
+                <div>
+                  <strong>⚡ Escolher automaticamente o melhor download</strong>
+                  <div class="muted" style="font-size:12px;">Pula a tela de escolha das 3 opções e baixa automaticamente o melhor release compatível.</div>
+                </div>
+                <input type="checkbox" id="quick-auto-pick-best" />
+              </div>
+              <div class="toggle-row">
+                <div>
+                  <strong>Buffer Inteligente (+2 episódios)</strong>
+                  <div class="muted" style="font-size:12px;">A cada episódio assistido, baixa +2 automaticamente.</div>
+                </div>
+                <input type="checkbox" id="quick-smart-buffer" />
+              </div>
+              <div class="toggle-row">
+                <div>
+                  <strong>Limpeza Inteligente (+2 dias)</strong>
+                  <div class="muted" style="font-size:12px;">Sugere apagar episódios vistos há mais de 2 dias nas Notificações.</div>
+                </div>
+                <input type="checkbox" id="quick-watched-cleanup" />
+              </div>
+              <div class="toggle-row">
+                <div>
+                  <strong>Iniciar com o Windows</strong>
+                  <div class="muted" style="font-size:12px;">Mantém o Plex Curator rodando discretamente ao lado do relógio.</div>
+                </div>
+                <input type="checkbox" id="quick-win-startup" />
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row between wrap gap-sm">
+              <div>
+                <h3 style="margin:0;">🔄 Atualizações Automáticas</h3>
+                <div class="muted" id="upd-status-text" style="font-size:12.5px; margin-top:4px;">Verificando versão atual...</div>
+              </div>
+              <button type="button" class="btn btn-secondary" id="btn-check-updates">Verificar Atualizações</button>
+            </div>
+          </div>
+
+          <details class="adv-box" id="advanced-settings-box">
+            <summary>
+              <span>⚙ Modo Avançado (Conexões, Indexadores, Discos, Simulador e Logs)</span>
+              <span class="pill pill-muted" id="adv-version-pill">v1.2.0</span>
+            </summary>
+            <div class="adv-content">
+              <div class="segmented" id="adv-subtabs" style="margin:14px 0 18px;">
+                <button type="button" class="seg-btn active" data-adv="conn">Conexões</button>
+                <button type="button" class="seg-btn" data-adv="quality">Regras &amp; Pesos</button>
+                <button type="button" class="seg-btn" data-adv="disks">Discos &amp; Benchmark</button>
+                <button type="button" class="seg-btn" data-adv="sim">Simulador</button>
+                <button type="button" class="seg-btn" data-adv="logs">Logs</button>
+              </div>
+
+              <div class="adv-panel" id="adv-conn">
+                <div class="form-grid-2">
+                  <label class="field">URL do Plex <input type="text" id="cfg-plex-url" /></label>
+                  <label class="field">X-Plex-Token <input type="password" id="cfg-plex-token" /></label>
+                  <label class="field">Provedor de Busca
+                    <select id="cfg-idx-provider">
+                      <option value="direct">Busca Direta Pública (Zero Config)</option>
+                      <option value="qbittorrent">Plugins de Busca do qBittorrent</option>
+                      <option value="prowlarr">Prowlarr</option>
+                      <option value="jackett">Jackett</option>
+                    </select>
+                  </label>
+                  <label class="field">URL Prowlarr/Jackett <input type="text" id="cfg-idx-url" /></label>
+                  <label class="field">API Key Indexador <input type="password" id="cfg-idx-key" /></label>
+                  <label class="field">URL qBittorrent WebUI <input type="text" id="cfg-qb-url" /></label>
+                  <label class="field">Usuário qBittorrent <input type="text" id="cfg-qb-user" /></label>
+                  <label class="field">Senha qBittorrent <input type="password" id="cfg-qb-pass" /></label>
+                  <label class="field">Modo de Organização
+                    <select id="cfg-qb-link">
+                      <option value="hardlink">Hardlink (Recomendado)</option>
+                      <option value="move">Mover</option>
+                      <option value="copy">Copiar</option>
+                    </select>
+                  </label>
+                  <label class="field">Repositório GitHub (Updates) <input type="text" id="cfg-upd-repo" placeholder="usuario/plex-curator" /></label>
+                </div>
+                <div class="row gap-md wrap" style="margin-top:12px;">
+                  <label class="check-inline"><input type="checkbox" id="cfg-idx-use-qb" /> Somar plugins do qBittorrent na busca</label>
+                  <label class="check-inline"><input type="checkbox" id="cfg-upd-auto" /> Checar atualizações automaticamente</label>
+                </div>
+                <div class="row gap-sm wrap" style="margin-top:16px;">
+                  <button type="button" class="btn btn-sm btn-secondary" id="btn-test-plex">Testar Plex</button>
+                  <button type="button" class="btn btn-sm btn-secondary" id="btn-test-indexer">Testar Busca</button>
+                  <button type="button" class="btn btn-sm btn-secondary" id="btn-test-engine">Testar Motor</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="btn-save-advanced">💾 Salvar Ajustes Avançados</button>
+                </div>
+              </div>
+
+              <div class="adv-panel hidden" id="adv-quality">
+                <div class="form-grid-3">
+                  <label class="field">Seeders mínimos <input type="number" id="cfg-q-seeders" min="1" /></label>
+                  <label class="field">4K Mín (GB/h) <input type="number" step="0.1" id="cfg-q-4k-min" /></label>
+                  <label class="field">4K Máx (GB/h) <input type="number" step="0.1" id="cfg-q-4k-max" /></label>
+                  <label class="field">Peso Espaço Livre (<span id="lbl-w-free">55%</span>) <input type="range" id="cfg-d-wfree" min="10" max="90" /></label>
+                  <label class="field">Espaço Mínimo Livre (GB) <input type="number" id="cfg-d-minfree" /></label>
+                  <label class="field">Eps iniciais (série) <input type="number" id="cfg-buf-initial" min="1" max="10" /></label>
+                  <label class="field">Eps no buffer / visto <input type="number" id="cfg-buf-per-watched" min="1" max="5" /></label>
+                  <label class="field">Dias antes de limpar <input type="number" id="cfg-clean-days" min="0" max="30" /></label>
+                  <label class="field">Modo de Scan
+                    <select id="cfg-auto-mode">
+                      <option value="manual">Manual</option>
+                      <option value="auto">Automático</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="row gap-md wrap" style="margin-top:12px;">
+                  <label class="check-inline"><input type="checkbox" id="cfg-q-2160" /> Priorizar 2160p</label>
+                  <label class="check-inline"><input type="checkbox" id="cfg-q-hdr" /> Priorizar HDR</label>
+                  <label class="check-inline"><input type="checkbox" id="cfg-q-dovi" /> Bloquear DoVi-Only</label>
+                  <label class="check-inline"><input type="checkbox" id="cfg-q-hybrid" /> Permitir HDR+DoVi</label>
+                  <label class="check-inline"><input type="checkbox" id="cfg-q-multi" /> Penalizar Multi-Áudio</label>
+                  <label class="check-inline"><input type="checkbox" id="cfg-q-remux" /> Penalizar Remux gigante</label>
+                  <label class="check-inline"><input type="checkbox" id="cfg-d-keep-season" /> Manter temporada no mesmo disco</label>
+                  <label class="check-inline"><input type="checkbox" id="cfg-auto-plex-scan" /> Atualizar Plex ao concluir</label>
+                </div>
+                <div style="margin-top:14px;">
+                  <button type="button" class="btn btn-sm btn-primary" id="btn-save-quality">💾 Salvar Regras</button>
+                </div>
+              </div>
+
+              <div class="adv-panel hidden" id="adv-disks">
+                <div class="row between wrap gap-sm" style="margin-bottom:12px;">
+                  <span class="muted" style="font-size:12.5px;">Somente discos locais cadastrados no Plex são permitidos (nuvem/rede bloqueados).</span>
+                  <button type="button" class="btn btn-sm btn-secondary" id="btn-refresh-disks">↻ Atualizar Discos</button>
+                </div>
+                <div id="disks-container" class="stack"></div>
+              </div>
+
+              <div class="adv-panel hidden" id="adv-sim">
+                <div class="form-grid-3" style="margin-bottom:10px;">
+                  <label class="field">Série <input type="text" id="sim-show" value="Severance" /></label>
+                  <label class="field">Episódio <input type="text" id="sim-ep" value="S02E04" /></label>
+                  <label class="field">Duração (min) <input type="number" id="sim-runtime" value="52" /></label>
+                </div>
+                <div id="sim-rows" class="stack" style="margin-bottom:10px;"></div>
+                <div class="row gap-sm">
+                  <button type="button" class="btn btn-sm btn-secondary" id="btn-sim-add">+ Candidato</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="btn-sim-run">⚡ Simular Score</button>
+                </div>
+                <div id="sim-results" style="margin-top:14px;"></div>
+              </div>
+
+              <div class="adv-panel hidden" id="adv-logs">
+                <div class="row between" style="margin-bottom:10px;">
+                  <span class="muted" style="font-size:12.5px;">Últimos 100 eventos do sistema</span>
+                  <button type="button" class="btn btn-sm btn-secondary" id="btn-refresh-logs">↻ Atualizar</button>
+                </div>
+                <div id="logs-container" class="stack" style="max-height:360px; overflow-y:auto;"></div>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== FULL-PAGE IMMERSIVE DETAIL VIEW (REF #2 + #3) ==================== -->
+  <div class="detail-page hidden" id="detail-page" role="dialog" aria-modal="true">
+    <div class="detail-topbar">
+      <button type="button" class="btn btn-sm btn-secondary" id="btn-detail-back">← Voltar</button>
+      <button type="button" class="btn btn-sm btn-secondary" id="btn-close-detail">✕ Fechar</button>
+    </div>
+
+    <div class="detail-hero" id="detail-hero">
+      <div class="detail-hero-bg" id="detail-hero-bg"></div>
+      <div class="detail-hero-scrim"></div>
+      <div class="detail-hero-inner">
+        <img class="detail-poster hidden" id="detail-poster" alt="" />
+        <div class="detail-hero-info">
+          <div class="row gap-xs wrap" id="detail-badges"></div>
+          <h1 class="detail-title" id="detail-title"></h1>
+          <p class="detail-tagline hidden" id="detail-tagline"></p>
+          <div class="detail-meta-line" id="detail-meta-line"></div>
+          <p class="detail-synopsis" id="detail-synopsis"></p>
+          <div class="row gap-sm wrap" id="detail-action-buttons" style="margin-top:6px;"></div>
+          <div id="detail-action-sub" class="muted" style="font-size:12px;"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="detail-body">
+      <!-- Collapsible Inline YouTube Trailer Theater -->
+      <section class="detail-trailer-theater hidden" id="detail-trailer-theater">
+        <div class="detail-trailer-head">
+          <strong style="font-size:14px;">▶ Trailer Oficial</strong>
+          <div class="row gap-sm">
+            <a id="detail-yt-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-secondary hidden">Abrir no YouTube ↗</a>
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-close-trailer">✕ Fechar Trailer</button>
+          </div>
+        </div>
+        <div class="detail-trailer-frame" id="detail-trailer-box"></div>
+      </section>
+
+      <!-- Critic Aggregator Ratings Strip (Ref #3) -->
+      <section class="detail-ratings-strip hidden" id="detail-ratings-strip"></section>
+
+      <!-- Seasons & 16:9 Episodes Section (Ref #2 — for Series!) -->
+      <section class="hidden" id="detail-seasons-section">
+        <div class="shelf-header" style="margin-bottom:8px;">
+          <h2 class="shelf-title">📺 Temporadas &amp; Episódios</h2>
+          <span class="shelf-sub" id="detail-seasons-sub"></span>
+        </div>
+        <div class="season-tabs" id="detail-season-tabs"></div>
+        <div class="episodes-rail" id="detail-episodes-grid"></div>
+      </section>
+
+      <!-- Cast & Crew Circular Avatars (Ref #3) -->
+      <section class="hidden" id="detail-cast-section">
+        <div class="shelf-header">
+          <h2 class="shelf-title">🎭 Elenco &amp; Direção</h2>
+        </div>
+        <div class="cast-rail" id="detail-cast-rail"></div>
+      </section>
+
+      <!-- Technical Sheet (Ref #3) -->
+      <section class="hidden" id="detail-facts-section">
+        <div class="shelf-header">
+          <h2 class="shelf-title">📋 Ficha Técnica</h2>
+        </div>
+        <div class="facts-grid" id="detail-facts-grid"></div>
+      </section>
+
+      <!-- Recent Critic Reviews (Ref #3) -->
+      <section class="hidden" id="detail-reviews-section">
+        <div class="shelf-header">
+          <h2 class="shelf-title">✍️ Críticas Recentes</h2>
+          <span class="shelf-sub">Avaliações verificadas da crítica especializada</span>
+        </div>
+        <div class="reviews-grid" id="detail-reviews-grid"></div>
+      </section>
+
+      <!-- Similar Movies & Series (Ref #2 + #3) -->
+      <section class="hidden" id="detail-similar-section">
+        <div class="shelf-header">
+          <h2 class="shelf-title" id="detail-similar-title">✨ Semelhantes para Você</h2>
+        </div>
+        <div class="rail-wrap">
+          <button type="button" class="rail-arrow prev" data-rail-step="-1" aria-label="Anterior">‹</button>
+          <div class="rail-track" id="detail-similar-rail"></div>
+          <button type="button" class="rail-arrow next" data-rail-step="1" aria-label="Próximo">›</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- ==================== FLOATING LIVE DOWNLOAD PILL ==================== -->
+  <div class="floating-pill hidden" id="floating-dl-pill" role="button" tabindex="0">
+    <span class="pulse-dot"></span>
+    <div style="flex:1; min-width:0;">
+      <div class="row between gap-xs">
+        <strong id="pill-dl-title" style="font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Baixando...</strong>
+        <span id="pill-dl-speed" style="font-size:11.5px; color:#c4b5fd; font-weight:700;"></span>
+      </div>
+      <div class="progress-track" style="margin:5px 0 3px;"><span class="progress-fill blue" id="pill-dl-bar" style="width:0%"></span></div>
+      <div id="pill-dl-sub" class="muted" style="font-size:11px;"></div>
+    </div>
+  </div>
+
+  <!-- ==================== SLIDE-OVER DOWNLOADS DRAWER ==================== -->
+  <div class="drawer-backdrop hidden" id="downloads-drawer">
+    <aside class="drawer-panel">
+      <div class="drawer-head">
+        <div>
+          <h3 style="margin:0; font-size:18px;">⬇ Downloads &amp; Atividade</h3>
+          <div class="muted" id="drawer-subtitle" style="font-size:12px; margin-top:2px;">Progresso em tempo real e troca rápida de versão</div>
+        </div>
+        <div class="row gap-xs">
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-sync-downloads" title="Sincronizar agora">↻</button>
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-close-downloads">✕</button>
+        </div>
+      </div>
+      <div class="drawer-body stack" id="downloads-list">
+        <div class="empty-state">Nenhum download ativo no momento.</div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ==================== SPOTLIGHT GLOBAL SEARCH (Ctrl+K) ==================== -->
+  <div class="modal-backdrop hidden" id="spotlight-modal">
+    <div class="modal-dialog spotlight-dialog">
+      <div class="spotlight-input-wrap">
+        <span style="font-size:19px;">🔍</span>
+        <input type="text" id="spotlight-input" placeholder="Buscar filmes, séries ou o que já tem no seu Plex..." autocomplete="off" />
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-close-spotlight">Esc</button>
+      </div>
+      <div class="modal-body">
+        <div class="row between wrap gap-sm">
+          <div class="segmented" id="spotlight-filter">
+            <button type="button" class="seg-btn active" data-sfilter="all">Tudo</button>
+            <button type="button" class="seg-btn" data-sfilter="local">No Meu Plex</button>
+            <button type="button" class="seg-btn" data-sfilter="discover">Para Baixar</button>
+            <button type="button" class="seg-btn" data-sfilter="show">Séries</button>
+            <button type="button" class="seg-btn" data-sfilter="movie">Filmes</button>
+          </div>
+          <span class="muted" id="spotlight-status" style="font-size:12px;">Digite pelo menos 2 letras...</span>
+        </div>
+        <div id="spotlight-results">
+          <div class="empty-state">Encontre instantaneamente novos filmes/séries para baixar ou títulos que já assistiu no Plex.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== LIBRARY ITEM MODAL (MANAGE EPISODES / DELETE) ==================== -->
+  <div class="modal-backdrop hidden" id="library-modal">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 id="lib-modal-title" style="margin:0; font-size:20px;"></h3>
+          <div class="row gap-xs wrap" id="lib-modal-badges" style="margin-top:8px;"></div>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-close-lib-modal">✕</button>
+      </div>
+      <div class="modal-body" id="lib-modal-body"></div>
+      <div class="modal-footer" id="lib-modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- ==================== SWITCH VERSION MODAL ==================== -->
+  <div class="modal-backdrop hidden" id="switch-modal">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 id="switch-modal-title" style="margin:0; font-size:19px;">⇄ Trocar Versão</h3>
+          <div class="muted" style="font-size:12px; margin-top:3px;">Escolha outra opção compatível com TV Samsung — o download anterior é cancelado automaticamente.</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-close-switch">✕</button>
+      </div>
+      <div class="modal-body" id="switch-modal-body">
+        <div class="empty-state">Buscando versões alternativas nos indexadores...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== ONBOARDING WIZARD ==================== -->
+  <div class="modal-backdrop hidden" id="onboarding-modal">
+    <div class="modal-dialog" style="max-width:620px;">
+      <div class="modal-header">
+        <div>
+          <h3 style="margin:0; font-size:22px;">🎬 Bem-vindo ao Plex Curator</h3>
+          <div class="muted" style="font-size:13px; margin-top:4px;">Vamos deixar tudo pronto em menos de 1 minuto.</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-close-wizard">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="card">
+          <strong style="display:block; margin-bottom:8px;">1. Conectar ao seu Plex</strong>
+          <div class="row gap-sm wrap">
+            <button type="button" class="btn btn-primary" id="wiz-btn-oauth">🔐 Entrar com Plex (1 clique)</button>
+            <button type="button" class="btn btn-secondary" id="wiz-btn-detect">⚡ Auto-Detectar no PC</button>
+          </div>
+          <div class="muted" id="wiz-plex-status" style="font-size:12px; margin-top:8px;"></div>
+        </div>
+        <div class="card">
+          <strong style="display:block; margin-bottom:8px;">2. Sua TV &amp; Qualidade</strong>
+          <div class="form-grid-2">
+            <label class="field">Marca da TV
+              <select id="wiz-tv">
+                <option value="samsung">TV Samsung (Bloquear DoVi-Only)</option>
+                <option value="other">Outra TV (LG / Sony / Apple TV)</option>
+              </select>
+            </label>
+            <label class="field">Qualidade Preferida
+              <select id="wiz-quality">
+                <option value="samsung_4k_hdr">4K HDR Balanceado (Recomendado)</option>
+                <option value="full_hd">1080p Leve</option>
+                <option value="max_quality">Qualidade Máxima (4K Remux)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div class="card">
+          <strong style="display:block; margin-bottom:8px;">3. Downloads &amp; Automação</strong>
+          <label class="field" style="margin-bottom:8px;">Motor de Download
+            <select id="wiz-engine">
+              <option value="auto">Automático (motor integrado libtorrent — sem instalar nada)</option>
+              <option value="embedded">Sempre Motor Embutido (libtorrent)</option>
+              <option value="qbittorrent">qBittorrent já instalado</option>
+            </select>
+          </label>
+          <label class="check-inline" style="margin-bottom:6px;"><input type="checkbox" id="wiz-cleanup" checked /> Avisar para liberar espaço após 2 dias assistidos</label>
+          <label class="check-inline"><input type="checkbox" id="wiz-startup" checked /> Iniciar automaticamente com o Windows</label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span class="muted" style="font-size:12px;">Você pode alterar tudo depois nos Ajustes (⚙).</span>
+        <button type="button" class="btn btn-primary" id="btn-wiz-finish">✓ Concluir e Começar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== TOP-3 DOWNLOAD OPTIONS PICKER MODAL ==================== -->
+  <div class="modal-backdrop hidden" id="download-picker-modal">
+    <div class="modal-dialog" style="max-width:760px;">
+      <div class="modal-header">
+        <div>
+          <h3 id="picker-modal-title" style="margin:0; font-size:20px;">⬇ Escolher versão para Download</h3>
+          <div class="muted" id="picker-modal-sub" style="font-size:12.5px; margin-top:4px;">
+            As 3 melhores opções ranqueadas pelas suas regras (4K HDR · TV Samsung · tamanho × seeders).
+          </div>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-close-picker">✕</button>
+      </div>
+      <div class="modal-body" id="picker-modal-body">
+        <div class="empty-state">Buscando e ranqueando as 3 melhores opções...</div>
+      </div>
+      <div class="modal-footer" style="flex-wrap:wrap; gap:10px;">
+        <label class="check-inline">
+          <input type="checkbox" id="chk-picker-auto-best" />
+          Pular esta etapa da próxima vez e deixar o Plex Curator escolher o melhor sempre
+        </label>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-cancel-picker">Cancelar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== VPN CONFIRMATION MODAL ==================== -->
+  <div class="modal-backdrop hidden" id="vpn-confirm-modal">
+    <div class="modal-dialog" style="max-width:500px;">
+      <div class="modal-header">
+        <div>
+          <h3 style="margin:0; font-size:19px;">🔒 VPN não detectada</h3>
+          <div class="muted" style="font-size:12.5px; margin-top:3px;">Proteção de VPN ativada nos Ajustes</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-close-vpn-modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="vpn-modal-msg" style="margin:0; font-size:14px; line-height:1.6; color:var(--text-soft);">
+          Nenhuma VPN ativa foi detectada neste computador. Deseja fazer este download mesmo assim sem VPN?
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="btn-vpn-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="btn-vpn-proceed">⬇ Baixar mesmo sem VPN</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/js/detail.js?v=38"></script>
+  <script src="/static/app.js?v=38"></script>
+</body>
+</html>

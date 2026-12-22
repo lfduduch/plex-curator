@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-16",
+  "endpoints": {
+    "knaben": "https://api.knaben.org/v1",
+    "apibay": "https://apibay.org/q.php",
+    "eztv": "https://eztvx.to/api/get-torrents",
+    "torrents_csv": "https://torrents-csv.com/service/search"
+  },
+  "public_trackers": [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://public.popcorn-tracker.org:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://open.demonii.com:1337/announce"
+  ]
+}
