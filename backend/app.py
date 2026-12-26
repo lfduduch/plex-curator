@@ -45,7 +45,12 @@ def _raise_vpn_conflict(exc: VpnRequiredError) -> None:
         },
     )
 
-FRONTEND_DIR = get_resource_path("frontend")
+_legacy_frontend = get_resource_path("frontend-legacy")
+FRONTEND_DIR = (
+    _legacy_frontend
+    if (_legacy_frontend / "app.js").exists()
+    else get_resource_path("frontend")
+)
 
 config_store = ConfigStore()
 db = Database()
