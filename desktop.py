@@ -22,8 +22,8 @@ from backend.tray_status import (
     create_tray_icon_image,
     summarize_tray_state,
 )
-from backend.version import APP_NAME, APP_VERSION, is_frozen
-from backend.windows_startup import is_windows_startup_enabled, set_windows_startup
+from backend.version import APP_NAME, APP_VERSION, get_install_dir, get_macos_app_bundle_path, is_frozen
+from backend.windows_startup import is_system_startup_enabled, set_system_startup
 
 
 def _is_port_open(host: str, port: int) -> bool:
@@ -52,22 +52,51 @@ def _aria2_rpc_sync(method: str) -> None:
         pass
 
 
+def _send_macos_notification(message: str, title: str) -> bool:
+    """Send a native macOS Notification Center alert via osascript argv (zero string interpolation)."""
+    try:
+        script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
+        subprocess.Popen(
+            ["osascript", "-e", script, str(message), str(title)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        return False
+
+
 def _safe_notify(icon: pystray.Icon, message: str, title: str) -> None:
-    """Send a native Windows tray toast notification safely (never crashes the tray loop)."""
+    """Send a native tray/menu-bar notification safely (never crashes the tray loop)."""
+    if sys.platform == "darwin":
+        if _send_macos_notification(message, title):
+            return
     try:
         icon.notify(message, title)
     except Exception:
         pass
 
 
+def _startup_menu_label() -> str:
+    if sys.platform == "darwin":
+        return "Iniciar com o macOS"
+    if os.name == "nt":
+        return "Iniciar com o Windows"
+    return "Iniciar com o sistema"
+
+
 def _build_relaunch_command(host: str, port: int) -> list[str]:
-    """Build the command to relaunch Plex Curator cleanly in tray mode."""
+    """Build the command to relaunch Plex Curator cleanly in tray / menu-bar mode."""
     extra = ["--host", host, "--port", str(port), "--minimized", "--wait-restart"]
     if is_frozen():
+        if sys.platform == "darwin":
+            bundle = get_macos_app_bundle_path()
+            if bundle and bundle.exists():
+                return ["open", "-n", "-a", str(bundle), "--args", *extra]
         return [str(Path(sys.executable).resolve()), *extra]
     exe = Path(sys.executable).resolve()
     pythonw = exe.with_name("pythonw.exe")
-    runner = pythonw if pythonw.exists() else exe
+    runner = pythonw if (os.name == "nt" and pythonw.exists()) else exe
     script = Path(__file__).resolve()
     return [str(runner), str(script), *extra]
 
@@ -148,9 +177,9 @@ def main() -> None:
         icon.stop()
 
     def on_toggle_startup(icon, item) -> None:
-        current = is_windows_startup_enabled()
+        current = is_system_startup_enabled()
         try:
-            set_windows_startup(not current)
+            set_system_startup(not current)
         except Exception:
             pass
 
@@ -174,9 +203,9 @@ def main() -> None:
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Reiniciar Servidor", on_restart),
                 pystray.MenuItem(
-                    "Iniciar com o Windows",
+                    _startup_menu_label(),
                     on_toggle_startup,
-                    checked=lambda _: is_windows_startup_enabled(),
+                    checked=lambda _: is_system_startup_enabled(),
                 ),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Encerrar Servidor", on_stop_server),
@@ -247,20 +276,20 @@ def main() -> None:
         orchestrator.embedded_engine.shutdown()
         server_thread.join(timeout=4.0)
         cmd = _build_relaunch_command(args.host, args.port)
-        creationflags = 0
+        popen_kwargs: dict = {
+            "cwd": str(get_install_dir() if is_frozen() else Path(__file__).resolve().parent),
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
         if os.name == "nt":
-            creationflags = (
+            popen_kwargs["creationflags"] = (
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                 | getattr(subprocess, "CREATE_NO_WINDOW", 0)
             )
+        else:
+            popen_kwargs["start_new_session"] = True
         try:
-            subprocess.Popen(
-                cmd,
-                cwd=str(Path(__file__).resolve().parent),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-            )
+            subprocess.Popen(cmd, **popen_kwargs)
         except Exception:
             pass
     else:

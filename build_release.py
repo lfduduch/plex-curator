@@ -49,6 +49,12 @@ def ensure_bundled_aria2() -> Path:
 
 
 def build() -> None:
+    if sys.platform == "darwin":
+        from build_macos import build as build_macos_release
+
+        build_macos_release()
+        return
+
     print(f"=== Plex Curator v{APP_VERSION} — Release Builder ===")
     aria2_exe = ensure_bundled_aria2()
     ico_path = ensure_icon()

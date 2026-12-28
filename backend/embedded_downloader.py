@@ -8,6 +8,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -229,11 +230,19 @@ class EmbeddedAria2Engine:
         return args
 
     def find_binary(self) -> Optional[Path]:
+        binary_name = "aria2c.exe" if os.name == "nt" else "aria2c"
         candidates = [
-            get_resource_path("bin", "aria2c.exe"),
-            get_install_dir() / "bin" / "aria2c.exe",
-            get_app_data_dir() / "bin" / "aria2c.exe",
+            get_resource_path("bin", binary_name),
+            get_install_dir() / "bin" / binary_name,
+            get_app_data_dir() / "bin" / binary_name,
         ]
+        if sys.platform == "darwin":
+            candidates.extend(
+                [
+                    Path("/opt/homebrew/bin/aria2c"),
+                    Path("/usr/local/bin/aria2c"),
+                ]
+            )
         for p in candidates:
             if p.exists():
                 return p
@@ -244,6 +253,14 @@ class EmbeddedAria2Engine:
         existing = self.find_binary()
         if existing:
             return existing
+
+        if os.name != "nt":
+            hint = (
+                "No macOS, instale `libtorrent` (recomendado) ou execute `brew install aria2`."
+                if sys.platform == "darwin"
+                else "Instale `libtorrent` ou o pacote `aria2` do sistema."
+            )
+            raise FileNotFoundError(f"Binário fallback `aria2c` não encontrado. {hint}")
 
         # Auto-download pinned official aria2 1.37.0 Windows 64-bit binary (with SHA-256 verification)
         import hashlib
@@ -329,18 +346,18 @@ class EmbeddedAria2Engine:
 
         exe = await self.ensure_binary()
         args = self.build_launch_args(exe, start_paused=start_paused)
-        creationflags = 0
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
         if os.name == "nt":
-            creationflags = (
+            popen_kwargs["creationflags"] = (
                 getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 | getattr(subprocess, "DETACHED_PROCESS", 0)
             )
-        self._proc = subprocess.Popen(
-            args,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
-        )
+        else:
+            popen_kwargs["start_new_session"] = True
+        self._proc = subprocess.Popen(args, **popen_kwargs)
 
         deadline = time.monotonic() + 12.0
         while time.monotonic() < deadline:

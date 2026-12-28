@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 from typing import Optional
 import urllib.parse
 
@@ -30,9 +31,9 @@ from backend.release_parser import parse_release_title
 from backend.scorer import rank_candidates
 from backend.torznab_client import TorznabClient
 from backend.updater import AutoUpdater, is_safe_remote_sources_url
-from backend.version import APP_VERSION, DEFAULT_GITHUB_REPO, get_resource_path, is_frozen
+from backend.version import APP_VERSION, DEFAULT_GITHUB_REPO, get_platform_name, get_resource_path, is_frozen
 from backend.vpn_check import check_vpn_status
-from backend.windows_startup import is_windows_startup_enabled, set_windows_startup
+from backend.windows_startup import is_system_startup_enabled, set_system_startup
 
 
 def _raise_vpn_conflict(exc: VpnRequiredError) -> None:
@@ -45,11 +46,16 @@ def _raise_vpn_conflict(exc: VpnRequiredError) -> None:
         },
     )
 
+_react_dist = get_resource_path("frontend") / "dist"
 _legacy_frontend = get_resource_path("frontend-legacy")
 FRONTEND_DIR = (
-    _legacy_frontend
-    if (_legacy_frontend / "app.js").exists()
-    else get_resource_path("frontend")
+    _react_dist
+    if (_react_dist / "index.html").exists()
+    else (
+        _legacy_frontend
+        if (_legacy_frontend / "app.js").exists()
+        else get_resource_path("frontend")
+    )
 )
 
 config_store = ConfigStore()
@@ -216,7 +222,8 @@ _MAX_IMAGE_BYTES = 12 * 1024 * 1024
 _CSP_HEADER = (
     "default-src 'self'; "
     "script-src 'self'; "
-    "style-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com data:; "
     "img-src 'self' https: data:; "
     "frame-src https://www.youtube.com https://www.youtube-nocookie.com; "
     "connect-src 'self'; "
@@ -315,6 +322,8 @@ async def _security_headers_middleware(request, call_next):
     return response
 
 
+if (FRONTEND_DIR / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIR / "assets")), name="assets")
 if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
@@ -345,8 +354,10 @@ async def get_status():
     cfg = config_store.get()
     active_engine = await orchestrator.resolve_download_engine()
     vpn = check_vpn_status()
+    startup_enabled = is_system_startup_enabled()
     return {
         "version": APP_VERSION,
+        "platform": get_platform_name(),
         "onboarding_completed": cfg.onboarding_completed or bool(cfg.plex.token.strip()),
         "active_engine": active_engine,
         "embedded_backend": getattr(orchestrator.embedded_engine, "engine_backend", "aria2"),
@@ -357,7 +368,8 @@ async def get_status():
             "message": vpn.get("message", ""),
             "require_vpn": bool(cfg.qbittorrent.require_vpn),
         },
-        "windows_startup": is_windows_startup_enabled(),
+        "windows_startup": startup_enabled,
+        "system_startup": startup_enabled,
         "update_info": updater.last_check,
         "last_scan_at": orchestrator.last_scan_at,
         "last_maintenance_at": orchestrator.last_maintenance_at,
@@ -395,12 +407,13 @@ async def update_config(new_cfg: AppConfig):
     if _is_masked_secret(new_cfg.qbittorrent.password):
         new_cfg.qbittorrent.password = existing.qbittorrent.password
 
-    # Security: validate qBittorrent executable_path (must be local qbittorrent.exe, never arbitrary binaries/UNC)
+    # Security: validate qBittorrent executable_path (must be local qBittorrent binary/app, never arbitrary binaries/UNC)
     if new_cfg.qbittorrent.executable_path.strip():
         if not is_valid_qbittorrent_executable(new_cfg.qbittorrent.executable_path):
+            expected_app = "qBittorrent.app ou qbittorrent" if sys.platform == "darwin" else "qbittorrent.exe"
             raise HTTPException(
                 status_code=400,
-                detail="Caminho do executável do qBittorrent inválido: informe um arquivo local 'qbittorrent.exe' válido.",
+                detail=f"Caminho do executável do qBittorrent inválido: informe um arquivo local '{expected_app}' válido.",
             )
 
     # Security: validate remote_sources_url against SSRF
@@ -586,7 +599,7 @@ async def complete_onboarding(req: OnboardingCompleteRequest):
     config_store.save(cfg)
 
     try:
-        set_windows_startup(req.enable_windows_startup)
+        set_system_startup(req.enable_windows_startup)
     except Exception:
         pass
 
@@ -622,7 +635,7 @@ class StartupToggleRequest(BaseModel):
 
 @app.get("/api/system/startup")
 async def get_startup_status():
-    return {"enabled": is_windows_startup_enabled()}
+    return {"enabled": is_system_startup_enabled(), "platform": get_platform_name()}
 
 
 @app.get("/api/system/vpn")
@@ -635,8 +648,8 @@ async def get_vpn_status():
 @app.post("/api/system/startup")
 async def toggle_startup(req: StartupToggleRequest):
     try:
-        enabled = set_windows_startup(req.enabled)
-        return {"enabled": enabled}
+        enabled = set_system_startup(req.enabled)
+        return {"enabled": enabled, "platform": get_platform_name()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -703,6 +716,14 @@ async def open_folder_in_explorer(req: OpenFolderRequest):
             subprocess.Popen(["explorer.exe", f"/select,{resolved}"])
         elif resolved.is_dir():
             os.startfile(str(resolved))
+    elif sys.platform == "darwin":
+        if resolved.is_file():
+            subprocess.Popen(["open", "-R", str(resolved)])
+        elif resolved.is_dir():
+            subprocess.Popen(["open", str(resolved)])
+    else:
+        open_target = resolved if resolved.is_dir() else resolved.parent
+        subprocess.Popen(["xdg-open", str(open_target)])
     return {"ok": True, "opened": str(resolved)}
 
 

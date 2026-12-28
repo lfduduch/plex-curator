@@ -2,12 +2,22 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import platform
+import sys
 import urllib.parse
 import uuid
 from typing import Any, Optional
 import httpx
 
 from backend.version import APP_NAME, APP_VERSION
+
+
+def _plex_platform_and_device() -> tuple[str, str]:
+    if sys.platform == "darwin":
+        return "macOS", "Mac"
+    if sys.platform == "win32":
+        return "Windows", "PC"
+    return platform.system() or "Linux", "PC"
 
 _PLEX_DIRECT_IP_RE = re.compile(r"^(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})\.[a-z0-9]+\.plex\.direct$", re.IGNORECASE)
 
@@ -75,13 +85,14 @@ _is_local_https_url = is_local_https_url
 
 
 def _plex_tv_headers(client_id: str, token: Optional[str] = None) -> dict[str, str]:
+    plat, dev = _plex_platform_and_device()
     headers = {
         "Accept": "application/json",
         "X-Plex-Product": APP_NAME,
         "X-Plex-Version": APP_VERSION,
         "X-Plex-Client-Identifier": client_id,
-        "X-Plex-Platform": "Windows",
-        "X-Plex-Device": "PC",
+        "X-Plex-Platform": plat,
+        "X-Plex-Device": dev,
         "X-Plex-Device-Name": "Plex Curator",
     }
     if token:
@@ -111,13 +122,14 @@ class PlexOAuthClient:
 
         pin_id = int(data["id"])
         code = str(data["code"])
+        plat, dev = _plex_platform_and_device()
         params = urllib.parse.urlencode(
             {
                 "clientID": cid,
                 "code": code,
                 "context[device][product]": APP_NAME,
-                "context[device][platform]": "Windows",
-                "context[device][device]": "PC",
+                "context[device][platform]": plat,
+                "context[device][device]": dev,
             }
         )
         auth_url = f"https://app.plex.tv/auth#?{params}"

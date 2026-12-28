@@ -5,7 +5,9 @@ from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import time
 import urllib.parse
 from typing import Any, AsyncIterator, Optional
@@ -54,8 +56,9 @@ def is_safe_torrent_relative_path(rel_path: str) -> bool:
 
 def is_valid_qbittorrent_executable(path_str: str) -> bool:
     """
-    Validate that a configured executable path points strictly to a local `qbittorrent.exe`
-    (blocks arbitrary executables like cmd.exe/powershell.exe, UNC network shares, and symlinks).
+    Validate that a configured executable path points strictly to a local qBittorrent binary/app
+    (`qbittorrent.exe` on Windows, `qbittorrent.app` or `qbittorrent` on macOS/Linux).
+    Blocks arbitrary executables (cmd.exe, powershell.exe, /bin/sh), UNC network shares, and symlinks.
     """
     raw = (path_str or "").strip()
     if not raw or "\x00" in raw:
@@ -65,19 +68,52 @@ def is_valid_qbittorrent_executable(path_str: str) -> bool:
         return False
     try:
         p = Path(raw)
-        if p.name.lower() != "qbittorrent.exe":
+        if not p.is_absolute() or p.is_symlink():
             return False
-        if not p.is_absolute() or p.is_symlink() or not p.is_file():
-            return False
-        return True
+        name_lower = p.name.lower()
+        if name_lower == "qbittorrent.exe":
+            return p.is_file()
+        if name_lower == "qbittorrent.app" and p.is_dir():
+            inner = p / "Contents" / "MacOS" / "qbittorrent"
+            return inner.is_file() and not inner.is_symlink()
+        if name_lower == "qbittorrent":
+            return p.is_file()
+        return False
     except Exception:
         return False
 
 
+def _resolve_qbittorrent_launch_target(path_str: str) -> str:
+    p = Path(path_str)
+    if p.name.lower() == "qbittorrent.app" and p.is_dir():
+        inner = p / "Contents" / "MacOS" / "qbittorrent"
+        if inner.is_file():
+            return str(inner.resolve())
+    return str(p.resolve())
+
+
 def find_qbittorrent_executable(configured_path: str = "") -> Optional[str]:
-    """Locate qbittorrent.exe on Windows (validated configured path, Program Files, or Registry)."""
+    """Locate qBittorrent on Windows, macOS, or Linux."""
     if configured_path and is_valid_qbittorrent_executable(configured_path):
-        return str(Path(configured_path).resolve())
+        return _resolve_qbittorrent_launch_target(configured_path)
+
+    if sys.platform == "darwin":
+        mac_candidates = [
+            Path("/Applications/qbittorrent.app/Contents/MacOS/qbittorrent"),
+            Path("/Applications/qBittorrent.app/Contents/MacOS/qbittorrent"),
+            Path.home() / "Applications" / "qbittorrent.app" / "Contents" / "MacOS" / "qbittorrent",
+            Path.home() / "Applications" / "qBittorrent.app" / "Contents" / "MacOS" / "qbittorrent",
+            Path("/opt/homebrew/bin/qbittorrent"),
+            Path("/usr/local/bin/qbittorrent"),
+        ]
+        for p in mac_candidates:
+            if p.is_file():
+                return str(p)
+        in_path = shutil.which("qbittorrent")
+        return in_path if in_path else None
+
+    if os.name != "nt":
+        return shutil.which("qbittorrent")
 
     candidates = [
         r"C:\Program Files\qBittorrent\qbittorrent.exe",
@@ -88,22 +124,21 @@ def find_qbittorrent_executable(configured_path: str = "") -> Optional[str]:
         if p and Path(p).exists():
             return p
 
-    if os.name == "nt":
-        try:
-            import winreg
+    try:
+        import winreg
 
-            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-                try:
-                    with winreg.OpenKey(
-                        root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\qbittorrent.exe"
-                    ) as key:
-                        val, _ = winreg.QueryValueEx(key, None)
-                        if val and Path(val).exists():
-                            return str(val)
-                except OSError:
-                    continue
-        except Exception:
-            pass
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(
+                    root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\qbittorrent.exe"
+                ) as key:
+                    val, _ = winreg.QueryValueEx(key, None)
+                    if val and Path(val).exists():
+                        return str(val)
+            except OSError:
+                continue
+    except Exception:
+        pass
     return None
 
 
@@ -196,23 +231,24 @@ class QBittorrentClient:
 
         exe = find_qbittorrent_executable(self.settings.executable_path)
         if not exe:
+            app_hint = "qBittorrent.app" if sys.platform == "darwin" else "qbittorrent.exe"
             raise FileNotFoundError(
-                "qBittorrent não está rodando e 'qbittorrent.exe' não foi encontrado automaticamente. "
+                f"qBittorrent não está rodando e '{app_hint}' não foi encontrado automaticamente. "
                 "Informe o caminho do executável em Configurações."
             )
 
-        creationflags = 0
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
         if os.name == "nt":
-            creationflags = (
+            popen_kwargs["creationflags"] = (
                 getattr(subprocess, "DETACHED_PROCESS", 0)
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             )
-        subprocess.Popen(
-            [exe],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
-        )
+        else:
+            popen_kwargs["start_new_session"] = True
+        subprocess.Popen([exe], **popen_kwargs)
 
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:

@@ -4,11 +4,13 @@ import ctypes
 import json
 import math
 import os
+import plistlib
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from backend.config import DiskSettings
 from backend.database import Database
@@ -33,7 +35,41 @@ _DRIVE_TYPE_NAMES = {
     DRIVE_RAMDISK: "ramdisk",
 }
 
-_ALLOWED_LOCAL_FS = {"NTFS", "REFS", "EXFAT"}
+_ALLOWED_LOCAL_FS_WINDOWS = {"NTFS", "REFS", "EXFAT"}
+_ALLOWED_LOCAL_FS_MACOS = {
+    "APFS",
+    "CASE-SENSITIVE APFS",
+    "HFS",
+    "HFS+",
+    "JHFS+",
+    "HFSX",
+    "EXFAT",
+    "NTFS",
+}
+_ALLOWED_LOCAL_FS_POSIX = _ALLOWED_LOCAL_FS_MACOS | {"EXT4", "EXT3", "XFS", "BTRFS", "ZFS"}
+_ALLOWED_LOCAL_FS = _ALLOWED_LOCAL_FS_WINDOWS | _ALLOWED_LOCAL_FS_POSIX
+
+_REMOTE_FS_NAMES = {
+    "SMBFS",
+    "SMB",
+    "CIFS",
+    "AFPFS",
+    "AFP",
+    "NFS",
+    "NFS4",
+    "WEBDAV",
+    "WEBDAVFS",
+    "FUSEFS",
+    "OSXFUSE",
+    "MACFUSE",
+    "FUSE-T",
+    "RCLONE",
+    "LUCIDFS",
+    "DRIVEFS",
+    "WINFSP",
+    "DOKAN",
+    "CBFS",
+}
 
 _ESTIMATED_SPEEDS = {
     "NVMe": (2200.0, 1600.0),
@@ -44,19 +80,170 @@ _ESTIMATED_SPEEDS = {
 
 
 def extract_drive_root(path_str: str) -> str:
-    """Return Windows drive root like 'D:\\' or UNC prefix for network paths."""
+    """
+    Return the volume/mount root for a library path:
+    - Windows: 'D:\\' or UNC prefix ('\\\\NAS\\Share')
+    - macOS/POSIX: '/Volumes/MediaSSD' or '/' (resolving real mount points when available)
+    """
     cleaned = path_str.strip()
     if cleaned.startswith("\\\\") or cleaned.startswith("//"):
         return cleaned
+
+    # Explicit Windows drive letter (works even when running tests on POSIX)
+    if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+        return f"{cleaned[0].upper()}\\"
+
     p = Path(cleaned)
     if p.drive:
         return f"{p.drive.upper()}\\"
+
+    # POSIX / macOS paths
+    if cleaned.startswith("/"):
+        # If running on POSIX and path exists, walk up to the real mount point
+        if os.name != "nt":
+            cur = Path(cleaned)
+            while cur != cur.parent:
+                try:
+                    if os.path.ismount(str(cur)):
+                        return str(cur)
+                except OSError:
+                    break
+                cur = cur.parent
+        # Fallback heuristic (macOS external volumes live under /Volumes/<Name>)
+        parts = [part for part in cleaned.split("/") if part]
+        if len(parts) >= 2 and parts[0] == "Volumes":
+            return f"/Volumes/{parts[1]}"
+        return "/"
+
     return cleaned
+
+
+def parse_macos_diskutil_plist(plist_data: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+    """
+    Parse `diskutil info -plist <mount>` output into:
+    (drive_type, volume_label, filesystem, physical_info_dict).
+    """
+    vol_name = str(plist_data.get("VolumeName") or "").strip()
+    fs_type = str(
+        plist_data.get("FilesystemType")
+        or plist_data.get("FilesystemName")
+        or ""
+    ).strip().upper()
+    # Normalize macOS display names like "APFS" / "Mac OS Extended (Journaled)"
+    if "MAC OS EXTENDED" in fs_type:
+        fs_type = "JHFS+"
+    elif "APFS" in fs_type:
+        fs_type = "APFS"
+    elif "EXFAT" in fs_type:
+        fs_type = "EXFAT"
+
+    bus = str(plist_data.get("BusProtocol") or "").strip()
+    bus_upper = bus.upper()
+    media_name = str(plist_data.get("MediaName") or "").strip()
+    device_location = str(plist_data.get("DeviceLocation") or "").strip()
+    virtual_or_phys = str(plist_data.get("VirtualOrPhysical") or "").strip().lower()
+    has_apfs_phys = bool(plist_data.get("APFSPhysicalStores"))
+    solid_state = plist_data.get("SolidState")
+    removable_media = bool(plist_data.get("RemovableMedia") or plist_data.get("Removable"))
+    optical = bool(plist_data.get("OpticalMediaType") or plist_data.get("OpticalDeviceType"))
+
+    is_disk_image = "DISK IMAGE" in bus_upper or "DISK IMAGE" in media_name.upper()
+    is_remote_fs = fs_type in _REMOTE_FS_NAMES or any(
+        tok in fs_type for tok in ("SMB", "AFP", "NFS", "WEBDAV", "FUSE")
+    )
+    # APFS containers report VirtualOrPhysical == "Virtual" even on local physical Apple SSDs
+    is_virtual = is_disk_image or (
+        virtual_or_phys == "virtual"
+        and not has_apfs_phys
+        and fs_type != "APFS"
+        and "APPLE FABRIC" not in bus_upper
+    )
+
+    if is_remote_fs:
+        drive_type = "remote"
+    elif optical:
+        drive_type = "cdrom"
+    elif is_disk_image:
+        drive_type = "unknown"
+    elif removable_media:
+        drive_type = "removable"
+    else:
+        drive_type = "fixed"
+
+    if any(k in bus_upper for k in ("APPLE FABRIC", "NVME", "PCI-EXPRESS", "PCIE")) or "APPLE SSD" in media_name.upper():
+        norm_media = "NVMe"
+    elif solid_state is True or "SSD" in media_name.upper():
+        norm_media = "SSD"
+    elif solid_state is False or "HDD" in media_name.upper():
+        norm_media = "HDD"
+    else:
+        norm_media = "SSD" if fs_type == "APFS" and plist_data.get("Internal") else "Unknown"
+
+    phys_info = {
+        "media_type": norm_media,
+        "bus_type": bus or device_location,
+        "friendly_name": media_name or vol_name,
+        "is_virtual": is_virtual,
+    }
+    return drive_type, vol_name, fs_type, phys_info
+
+
+def _get_macos_mount_fs_fallback(mount_point: str) -> tuple[str, str, str]:
+    """Fallback via POSIX `mount` when `diskutil info` cannot inspect network/FUSE mounts."""
+    try:
+        proc = subprocess.run(
+            ["mount"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode != 0:
+            return "unknown", "", ""
+        target = mount_point.rstrip("/") or "/"
+        for line in proc.stdout.splitlines():
+            # Format: "<device> on <mount_point> (<fstype>, ...)"
+            if " on " not in line or " (" not in line:
+                continue
+            _, rest = line.split(" on ", 1)
+            mp, opts = rest.rsplit(" (", 1)
+            mp_norm = mp.strip().rstrip("/") or "/"
+            if mp_norm == target:
+                fs = opts.split(",", 1)[0].strip().upper()
+                label = Path(mp_norm).name if mp_norm != "/" else "Macintosh HD"
+                if fs in _REMOTE_FS_NAMES or any(t in fs for t in ("SMB", "AFP", "NFS", "WEBDAV", "FUSE")):
+                    return "remote", label, fs
+                return "fixed", label, fs
+    except Exception:
+        pass
+    return "unknown", "", ""
+
+
+def _get_macos_drive_info(drive_root: str) -> tuple[str, str, str, Optional[dict[str, Any]]]:
+    """Query macOS volume metadata via `diskutil info -plist` (fast & native)."""
+    try:
+        proc = subprocess.run(
+            ["diskutil", "info", "-plist", drive_root],
+            capture_output=True,
+            timeout=6,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            data = plistlib.loads(proc.stdout)
+            if isinstance(data, dict):
+                return parse_macos_diskutil_plist(data)
+    except Exception:
+        pass
+    # Network / FUSE mounts are often not managed by diskutil -> inspect `mount` table
+    dtype, label, fs = _get_macos_mount_fs_fallback(drive_root)
+    phys = None if dtype == "remote" else {"media_type": "Unknown", "bus_type": "", "friendly_name": label, "is_virtual": dtype != "fixed"}
+    return dtype, label, fs, phys
 
 
 def _get_win32_drive_info(drive_root: str) -> tuple[str, str, str]:
     """Return (drive_type_name, volume_label, filesystem) via Win32 API."""
     if os.name != "nt":
+        if sys.platform == "darwin":
+            dtype, label, fs, _ = _get_macos_drive_info(drive_root)
+            return dtype, label, fs
         return "fixed", "", "EXT4"
 
     kernel32 = ctypes.windll.kernel32
@@ -192,13 +379,18 @@ def classify_disk_safety(
         if kw_clean and kw_clean in combined_text:
             return False, f"Disco remoto/nuvem/virtual bloqueado (detectado: '{kw}')"
 
-    # 4. Filesystem check (Google Drive / LucidLink often report FAT32, FUSE, WinFsp, Dokan, CBFS, LucidFS)
+    # 4. Filesystem check (Google Drive / LucidLink / SMB / AFP / FUSE report FAT32, FUSE, WinFsp, Dokan, CBFS, SMBFS, etc.)
     fs_upper = filesystem.upper()
-    if fs_upper and fs_upper not in _ALLOWED_LOCAL_FS:
-        return False, f"Sistema de arquivos '{filesystem}' não permitido para biblioteca local (esperado NTFS/ReFS/exFAT)"
+    if fs_upper:
+        if fs_upper in _REMOTE_FS_NAMES:
+            return False, f"Sistema de arquivos remoto/virtual '{filesystem}' bloqueado"
+        allowed_fs = _ALLOWED_LOCAL_FS_WINDOWS if os.name == "nt" and not library_path.strip().startswith("/") else _ALLOWED_LOCAL_FS
+        if fs_upper not in allowed_fs:
+            expected = "NTFS/ReFS/exFAT" if os.name == "nt" else "APFS/HFS+/exFAT"
+            return False, f"Sistema de arquivos '{filesystem}' não permitido para biblioteca local (esperado {expected})"
 
     # 5. Physical disk verification (catches virtual mounted drives pretending to be DRIVE_FIXED)
-    if os.name == "nt" and physical_info is None:
+    if os.name == "nt" and not library_path.strip().startswith("/") and physical_info is None:
         return False, "Sem partição física local detectada (provável disco virtual/nuvem como Google Drive ou LucidLink)"
 
     if physical_info and physical_info.get("is_virtual"):
@@ -230,8 +422,11 @@ class DiskManager:
             drive_root = extract_drive_root(lib_path)
             drive_letter = drive_root[0].upper() if len(drive_root) >= 2 and drive_root[1] == ":" else ""
 
-            drive_type, volume_label, filesystem = _get_win32_drive_info(drive_root)
-            phys = phys_map.get(drive_letter) if drive_letter else None
+            if sys.platform == "darwin" and physical_map is None:
+                drive_type, volume_label, filesystem, phys = _get_macos_drive_info(drive_root)
+            else:
+                drive_type, volume_label, filesystem = _get_win32_drive_info(drive_root)
+                phys = phys_map.get(drive_letter) if drive_letter else phys_map.get(drive_root)
 
             is_allowed, block_reason = classify_disk_safety(
                 library_path=lib_path,

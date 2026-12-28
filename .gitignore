@@ -1,19 +1,25 @@
+# Segredos locais
+.env
+.env.local
+.env.*.local
+
+# Dados locais e cache SQLite
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+*.log
+
+# Python
 __pycache__/
 *.py[cod]
-.pytest_cache/
 .venv/
 venv/
-dist/
-build/
-releases/
-bin/
-config.json
-sources_cache.json
-*.env
-*.log
-*.lnk
-*.db
-*.db-wal
-*.db-shm
-.DS_Store
-Thumbs.db
+.pytest_cache/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+.vite/
+
+# Screenshots temporarios de QA
+qa-screenshots/

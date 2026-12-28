@@ -15,10 +15,18 @@ from typing import Any, Optional
 import httpx
 
 from backend.config import get_app_data_dir
-from backend.version import APP_VERSION, DEFAULT_GITHUB_REPO, get_install_dir, is_frozen
+from backend.version import (
+    APP_VERSION,
+    DEFAULT_GITHUB_REPO,
+    get_install_dir,
+    get_machine_arch,
+    get_macos_app_bundle_path,
+    get_platform_name,
+    is_frozen,
+)
 
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_SAFE_ASSET_NAME_RE = re.compile(r"^PlexCurator[-A-Za-z0-9._]+\.(exe|zip)$", re.IGNORECASE)
+_SAFE_ASSET_NAME_RE = re.compile(r"^PlexCurator[-A-Za-z0-9._]+\.(exe|zip|dmg)$", re.IGNORECASE)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ALLOWED_GITHUB_HOSTS = {
     "github.com",
@@ -82,22 +90,35 @@ def is_safe_update_asset_name(name: str) -> bool:
     return bool(_SAFE_ASSET_NAME_RE.match(raw))
 
 
-def validate_zip_members_safe(zip_path: Path, dest_root: Path) -> None:
-    """Reject any Zip Slip entries ('..', absolute paths, drive letters, or symlinks)."""
+def validate_zip_members_safe(
+    zip_path: Path,
+    dest_root: Path,
+    allow_internal_symlinks: bool = False,
+) -> None:
+    """Reject any Zip Slip entries ('..', absolute paths, drive letters, or unsafe symlinks)."""
     dest_resolved = dest_root.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             member = info.filename.replace("\\", "/")
             if not member or member.startswith("/") or re.match(r"^[A-Za-z]:", member):
                 raise ValueError(f"Arquivo ZIP rejeitado por caminho inseguro: {info.filename}")
-            # Reject Unix symlink mode bits if crafted in ZIP metadata
-            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
-                raise ValueError(f"Arquivo ZIP rejeitado: link simbólico não permitido ({info.filename}).")
             target = (dest_resolved / member).resolve()
             try:
                 target.relative_to(dest_resolved)
             except ValueError:
                 raise ValueError(f"Zip Slip bloqueado por segurança: {info.filename}")
+            # Check Unix symlink mode bits if present in ZIP metadata
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                if not allow_internal_symlinks:
+                    raise ValueError(f"Arquivo ZIP rejeitado: link simbólico não permitido ({info.filename}).")
+                link_target = zf.read(info).decode("utf-8", errors="replace").strip()
+                if not link_target or link_target.startswith("/") or re.match(r"^[A-Za-z]:", link_target):
+                    raise ValueError(f"Arquivo ZIP rejeitado: link simbólico absoluto não permitido ({info.filename}).")
+                link_resolved = (target.parent / link_target).resolve()
+                try:
+                    link_resolved.relative_to(dest_resolved)
+                except ValueError:
+                    raise ValueError(f"Zip Slip via symlink bloqueado por segurança: {info.filename}")
 
 
 def parse_semver(version_str: str) -> tuple[int, int, int]:
@@ -120,6 +141,55 @@ def verify_sha256(file_path: Path, expected_hex: str) -> bool:
         while chunk := f.read(1024 * 1024):
             h.update(chunk)
     return h.hexdigest().lower() == expected_hex.strip().lower()
+
+
+def select_release_asset(
+    assets: list[dict[str, Any]],
+    platform_name: Optional[str] = None,
+    machine_arch: Optional[str] = None,
+    frozen: Optional[bool] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Choose the best GitHub Release asset for the current OS & CPU architecture:
+    - macOS: prefer matching-arch `.zip` when frozen (in-place `.app` auto-update) or `.dmg` installer,
+      falling back to `universal` / any `macos` asset.
+    - Windows: prefer Setup `.exe` -> `win64.zip` -> standalone `.exe`.
+    """
+    plat = (platform_name or get_platform_name()).lower()
+    arch = (machine_arch or get_machine_arch()).lower()
+    is_pkg = is_frozen() if frozen is None else bool(frozen)
+
+    def _name(a: dict[str, Any]) -> str:
+        return str(a.get("name") or "").lower()
+
+    if plat == "macos":
+        mac_assets = [a for a in assets if any(k in _name(a) for k in ("macos", "darwin", "osx")) or _name(a).endswith(".dmg")]
+        arch_tokens = ("arm64", "aarch64", "apple") if arch == "arm64" else ("x86_64", "x64", "intel", "amd64")
+
+        def _matches_arch(a: dict[str, Any]) -> bool:
+            n = _name(a)
+            return any(tok in n for tok in arch_tokens)
+
+        def _is_universal(a: dict[str, Any]) -> bool:
+            n = _name(a)
+            return "universal" in n or (not any(tok in n for tok in ("arm64", "aarch64", "x86_64", "x64", "intel", "amd64")))
+
+        arch_zip = next((a for a in mac_assets if _name(a).endswith(".zip") and _matches_arch(a)), None)
+        arch_dmg = next((a for a in mac_assets if _name(a).endswith(".dmg") and _matches_arch(a)), None)
+        univ_zip = next((a for a in mac_assets if _name(a).endswith(".zip") and _is_universal(a)), None)
+        univ_dmg = next((a for a in mac_assets if _name(a).endswith(".dmg") and _is_universal(a)), None)
+        any_dmg = next((a for a in mac_assets if _name(a).endswith(".dmg")), None)
+        any_zip = next((a for a in mac_assets if _name(a).endswith(".zip")), None)
+
+        if is_pkg:
+            return arch_zip or univ_zip or arch_dmg or univ_dmg or any_zip or any_dmg
+        return arch_dmg or univ_dmg or arch_zip or univ_zip or any_dmg or any_zip
+
+    # Windows default
+    setup_asset = next((a for a in assets if "setup" in _name(a) and _name(a).endswith(".exe")), None)
+    zip_asset = next((a for a in assets if _name(a).endswith(".zip") and "win" in _name(a)), None)
+    exe_asset = next((a for a in assets if _name(a).endswith(".exe")), None)
+    return setup_asset or zip_asset or exe_asset
 
 
 class AutoUpdater:
@@ -179,12 +249,19 @@ class AutoUpdater:
         latest_tag = str(rel.get("tag_name") or rel.get("name") or "").strip()
         assets = rel.get("assets") or []
 
-        # Prefer Setup .exe -> portable .zip -> standalone .exe
-        setup_asset = next((a for a in assets if "setup" in a["name"].lower() and a["name"].lower().endswith(".exe")), None)
-        zip_asset = next((a for a in assets if a["name"].lower().endswith(".zip") and "win" in a["name"].lower()), None)
-        exe_asset = next((a for a in assets if a["name"].lower().endswith(".exe")), None)
-        chosen_asset = setup_asset or zip_asset or exe_asset
-        checksum_asset = next((a for a in assets if "sha256" in a["name"].lower()), None)
+        chosen_asset = select_release_asset(assets)
+        checksum_assets = [a for a in assets if "sha256" in str(a.get("name") or "").lower()]
+        # Prefer platform-specific checksum file first (e.g. SHA256SUMS-macos.txt on macOS), then shared SHA256SUMS.txt
+        plat_tag = get_platform_name()
+        checksum_assets.sort(
+            key=lambda a: (0 if plat_tag in str(a.get("name") or "").lower() else 1, str(a.get("name") or "").lower())
+        )
+        checksum_asset = checksum_assets[0] if checksum_assets else None
+        checksum_urls = [
+            str(a["browser_download_url"])
+            for a in checksum_assets
+            if a.get("browser_download_url")
+        ]
 
         has_update = is_newer_version(latest_tag, APP_VERSION)
         result = {
@@ -201,6 +278,7 @@ class AutoUpdater:
             "asset_url": chosen_asset["browser_download_url"] if chosen_asset else None,
             "asset_size_mb": round((chosen_asset.get("size") or 0) / (1024 * 1024), 1) if chosen_asset else None,
             "checksum_url": checksum_asset["browser_download_url"] if checksum_asset else None,
+            "checksum_urls": checksum_urls,
             "is_frozen": is_frozen(),
             "message": (
                 f"Nova versão v{latest_tag.lstrip('vV')} disponível!"
@@ -216,17 +294,20 @@ class AutoUpdater:
         if not info.get("update_available"):
             return {"applied": False, "message": info.get("message", "Já está atualizado.")}
         if not info.get("asset_url") or not info.get("asset_name"):
-            raise ValueError("Release no GitHub não contém arquivo instalador (.exe) ou pacote (.zip).")
+            raise ValueError("Release no GitHub não contém instalador ou pacote compatível com este sistema.")
 
         asset_name = str(info.get("asset_name") or "").strip()
         asset_url = str(info.get("asset_url") or "").strip()
-        checksum_url = str(info.get("checksum_url") or "").strip()
+        raw_checksum_urls = info.get("checksum_urls") or (
+            [info.get("checksum_url")] if info.get("checksum_url") else []
+        )
+        checksum_urls = [str(u).strip() for u in raw_checksum_urls if str(u or "").strip()]
 
         if not is_safe_update_asset_name(asset_name):
             raise ValueError(f"Nome de arquivo de atualização bloqueado por segurança: '{asset_name}'.")
         if not is_safe_github_download_url(asset_url):
             raise ValueError("URL do instalador de atualização bloqueada: domínio fora do GitHub oficial.")
-        if not checksum_url or not is_safe_github_download_url(checksum_url):
+        if not checksum_urls or not all(is_safe_github_download_url(u) for u in checksum_urls):
             raise ValueError(
                 "Atualização recusada por segurança: a release não contém SHA256SUMS.txt válido no GitHub."
             )
@@ -246,17 +327,20 @@ class AutoUpdater:
         ) as client:
             # MANDATORY SHA-256 checksum verification before ever executing a downloaded update!
             expected_sha: Optional[str] = None
-            c_resp = await client.get(checksum_url)
-            if not is_safe_github_download_url(str(c_resp.url)):
-                raise ValueError("Redirecionamento inseguro ao baixar SHA256SUMS.txt.")
-            c_resp.raise_for_status()
-            for line in c_resp.text.splitlines():
-                parts = line.strip().split()
-                if len(parts) >= 2 and Path(parts[-1].lstrip("*")).name == asset_name:
-                    cand_hash = parts[0].strip()
-                    if _SHA256_HEX_RE.match(cand_hash):
-                        expected_sha = cand_hash.lower()
-                        break
+            for c_url in checksum_urls:
+                c_resp = await client.get(c_url)
+                if not is_safe_github_download_url(str(c_resp.url)):
+                    raise ValueError("Redirecionamento inseguro ao baixar SHA256SUMS.txt.")
+                c_resp.raise_for_status()
+                for line in c_resp.text.splitlines():
+                    parts = line.strip().split()
+                    if len(parts) >= 2 and Path(parts[-1].lstrip("*")).name == asset_name:
+                        cand_hash = parts[0].strip()
+                        if _SHA256_HEX_RE.match(cand_hash):
+                            expected_sha = cand_hash.lower()
+                            break
+                if expected_sha:
+                    break
 
             if not expected_sha:
                 raise ValueError(
@@ -318,6 +402,62 @@ class AutoUpdater:
                     "downloaded_to": str(dest_file),
                     "message": f"Atualização v{info['latest_version']} verificada (SHA-256 OK)! Reiniciando aplicativo...",
                 }
+
+        # Apply update on macOS
+        if sys.platform == "darwin":
+            if dest_file.suffix.lower() == ".dmg":
+                subprocess.Popen(
+                    ["open", str(dest_file)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return {
+                    "applied": True,
+                    "restarting": False,
+                    "downloaded_to": str(dest_file),
+                    "message": (
+                        f"Instalador macOS v{info['latest_version']} verificado (SHA-256 OK) e aberto no Finder! "
+                        "Arraste o Plex Curator para a pasta Aplicativos para concluir."
+                    ),
+                }
+
+            if dest_file.suffix.lower() == ".zip" and is_frozen():
+                app_bundle = get_macos_app_bundle_path()
+                if app_bundle and app_bundle.exists():
+                    staging_dir = (updates_dir / "stage_macos").resolve()
+                    validate_zip_members_safe(dest_file, staging_dir, allow_internal_symlinks=True)
+                    # Pass paths strictly via environment variables (zero shell interpolation!)
+                    sh_cmd = (
+                        'while kill -0 "$PC_UPD_PID" 2>/dev/null; do sleep 1; done; '
+                        'rm -rf "$PC_UPD_STAGE"; mkdir -p "$PC_UPD_STAGE"; '
+                        'ditto -xk "$PC_UPD_ZIP" "$PC_UPD_STAGE" || unzip -oq "$PC_UPD_ZIP" -d "$PC_UPD_STAGE"; '
+                        'NEW_APP=$(find "$PC_UPD_STAGE" -maxdepth 2 -name "*.app" -print -quit); '
+                        'if [ -n "$NEW_APP" ]; then '
+                        '  rm -rf "$PC_UPD_APP.bak"; '
+                        '  mv "$PC_UPD_APP" "$PC_UPD_APP.bak" && mv "$NEW_APP" "$PC_UPD_APP" && rm -rf "$PC_UPD_APP.bak"; '
+                        'fi; '
+                        'rm -rf "$PC_UPD_STAGE"; '
+                        'open -a "$PC_UPD_APP"'
+                    )
+                    env = os.environ.copy()
+                    env["PC_UPD_PID"] = str(os.getpid())
+                    env["PC_UPD_ZIP"] = str(dest_file)
+                    env["PC_UPD_STAGE"] = str(staging_dir)
+                    env["PC_UPD_APP"] = str(app_bundle)
+                    subprocess.Popen(
+                        ["/bin/sh", "-c", sh_cmd],
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    return {
+                        "applied": True,
+                        "restarting": True,
+                        "downloaded_to": str(dest_file),
+                        "message": f"Atualização macOS v{info['latest_version']} verificada (SHA-256 OK)! Reiniciando aplicativo...",
+                    }
 
         return {
             "applied": True,

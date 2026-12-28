@@ -3,16 +3,48 @@ from __future__ import annotations
 import configparser
 import json
 import os
+import plistlib
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from backend.config import AppConfig
 
 
+def _detect_plex_macos(plist_path: Optional[Path] = None) -> dict[str, Any]:
+    target = plist_path or (
+        Path.home() / "Library" / "Preferences" / "com.plexapp.plexmediaserver.plist"
+    )
+    if not target.exists():
+        return {
+            "found": False,
+            "message": "Preferências do Plex Media Server não encontradas em ~/Library/Preferences.",
+        }
+    try:
+        with open(target, "rb") as f:
+            data = plistlib.load(f)
+        token = str((data or {}).get("PlexOnlineToken") or "").strip()
+        if token:
+            return {
+                "found": True,
+                "url": "http://127.0.0.1:32400",
+                "token": token,
+                "message": "Token do Plex detectado automaticamente nas Preferências do macOS.",
+            }
+    except Exception:
+        pass
+    return {
+        "found": False,
+        "message": "Token do Plex não encontrado em com.plexapp.plexmediaserver.plist.",
+    }
+
+
 def _detect_plex_windows() -> dict[str, Any]:
+    if sys.platform == "darwin":
+        return _detect_plex_macos()
     if os.name != "nt":
-        return {"found": False, "message": "Auto-detecção do Plex suportada apenas no Windows."}
+        return {"found": False, "message": "Use 'Entrar com Plex (1 clique)' para conectar sua conta."}
     try:
         import winreg
 
@@ -31,42 +63,67 @@ def _detect_plex_windows() -> dict[str, Any]:
     return {"found": False, "message": "Token do Plex não encontrado no Registro do Windows."}
 
 
-def _detect_prowlarr_or_jackett() -> dict[str, Any]:
+def _prowlarr_config_candidates() -> list[Path]:
+    if sys.platform == "darwin":
+        return [
+            Path.home() / "Library" / "Application Support" / "Prowlarr" / "config.xml",
+            Path.home() / ".config" / "Prowlarr" / "config.xml",
+        ]
+    if os.name == "nt":
+        return [Path(r"C:\ProgramData\Prowlarr\config.xml")]
+    return [Path.home() / ".config" / "Prowlarr" / "config.xml"]
+
+
+def _jackett_config_candidates() -> list[Path]:
+    if sys.platform == "darwin":
+        return [
+            Path.home() / ".config" / "Jackett" / "ServerConfig.json",
+            Path.home() / "Library" / "Application Support" / "Jackett" / "ServerConfig.json",
+        ]
+    if os.name == "nt":
+        return [Path(r"C:\ProgramData\Jackett\ServerConfig.json")]
+    return [Path.home() / ".config" / "Jackett" / "ServerConfig.json"]
+
+
+def _detect_prowlarr_or_jackett(
+    prowlarr_paths: Optional[list[Path]] = None,
+    jackett_paths: Optional[list[Path]] = None,
+) -> dict[str, Any]:
     # 1. Prowlarr
-    prowlarr_cfg = Path(r"C:\ProgramData\Prowlarr\config.xml")
-    if prowlarr_cfg.exists():
-        try:
-            root = ET.parse(prowlarr_cfg).getroot()
-            api_key = (root.findtext("ApiKey") or "").strip()
-            port = (root.findtext("Port") or "9696").strip()
-            if api_key:
-                return {
-                    "found": True,
-                    "provider": "prowlarr",
-                    "url": f"http://127.0.0.1:{port}",
-                    "api_key": api_key,
-                    "message": f"Prowlarr detectado em http://127.0.0.1:{port}.",
-                }
-        except Exception:
-            pass
+    for prowlarr_cfg in (prowlarr_paths if prowlarr_paths is not None else _prowlarr_config_candidates()):
+        if prowlarr_cfg.exists():
+            try:
+                root = ET.parse(prowlarr_cfg).getroot()
+                api_key = (root.findtext("ApiKey") or "").strip()
+                port = (root.findtext("Port") or "9696").strip()
+                if api_key:
+                    return {
+                        "found": True,
+                        "provider": "prowlarr",
+                        "url": f"http://127.0.0.1:{port}",
+                        "api_key": api_key,
+                        "message": f"Prowlarr detectado em http://127.0.0.1:{port}.",
+                    }
+            except Exception:
+                pass
 
     # 2. Jackett
-    jackett_cfg = Path(r"C:\ProgramData\Jackett\ServerConfig.json")
-    if jackett_cfg.exists():
-        try:
-            data = json.loads(jackett_cfg.read_text(encoding="utf-8"))
-            api_key = str(data.get("APIKey") or "").strip()
-            port = data.get("Port") or 9117
-            if api_key:
-                return {
-                    "found": True,
-                    "provider": "jackett",
-                    "url": f"http://127.0.0.1:{port}",
-                    "api_key": api_key,
-                    "message": f"Jackett detectado em http://127.0.0.1:{port}.",
-                }
-        except Exception:
-            pass
+    for jackett_cfg in (jackett_paths if jackett_paths is not None else _jackett_config_candidates()):
+        if jackett_cfg.exists():
+            try:
+                data = json.loads(jackett_cfg.read_text(encoding="utf-8"))
+                api_key = str(data.get("APIKey") or "").strip()
+                port = data.get("Port") or 9117
+                if api_key:
+                    return {
+                        "found": True,
+                        "provider": "jackett",
+                        "url": f"http://127.0.0.1:{port}",
+                        "api_key": api_key,
+                        "message": f"Jackett detectado em http://127.0.0.1:{port}.",
+                    }
+            except Exception:
+                pass
 
     return {
         "found": False,
@@ -74,13 +131,22 @@ def _detect_prowlarr_or_jackett() -> dict[str, Any]:
     }
 
 
-def _detect_qbittorrent() -> dict[str, Any]:
-    appdata = os.environ.get("APPDATA")
-    if not appdata:
-        return {"found": False, "message": "Pasta APPDATA não encontrada."}
+def _qbittorrent_ini_candidates() -> list[Path]:
+    if sys.platform == "darwin":
+        return [
+            Path.home() / ".config" / "qBittorrent" / "qBittorrent.ini",
+            Path.home() / "Library" / "Preferences" / "qBittorrent" / "qBittorrent.ini",
+        ]
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        return [Path(appdata) / "qBittorrent" / "qBittorrent.ini"] if appdata else []
+    return [Path.home() / ".config" / "qBittorrent" / "qBittorrent.ini"]
 
-    ini_path = Path(appdata) / "qBittorrent" / "qBittorrent.ini"
-    if not ini_path.exists():
+
+def _detect_qbittorrent(ini_candidates: Optional[list[Path]] = None) -> dict[str, Any]:
+    candidates = ini_candidates if ini_candidates is not None else _qbittorrent_ini_candidates()
+    ini_path = next((p for p in candidates if p.exists()), None)
+    if not ini_path:
         return {"found": False, "message": "Configuração do qBittorrent não encontrada."}
 
     try:

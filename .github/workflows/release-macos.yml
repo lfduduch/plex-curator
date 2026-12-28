@@ -1,0 +1,95 @@
+name: Build macOS Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend (React + Vite)
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run automated tests on macOS
+        run: pytest -v
+
+      - name: Build macOS .app, .zip, and .dmg
+        run: python build_macos.py
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: plex-curator-macos-${{ matrix.arch }}
+          path: |
+            releases/v*/PlexCurator-v*-macos-*.dmg
+            releases/v*/PlexCurator-v*-macos-*.zip
+            releases/v*/SHA256SUMS-macos-*.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Attach macOS builds to GitHub Release
+    needs: build-macos
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: plex-curator-macos-*
+          merge-multiple: true
+          path: dist-macos
+
+      - name: Combine macOS SHA-256 checksums
+        working-directory: dist-macos
+        run: |
+          cat SHA256SUMS-macos-*.txt | sort -u > SHA256SUMS-macos.txt
+          cat SHA256SUMS-macos.txt
+
+      - name: Attach assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-macos/PlexCurator-v*-macos-*.dmg
+            dist-macos/PlexCurator-v*-macos-*.zip
+            dist-macos/SHA256SUMS-macos.txt

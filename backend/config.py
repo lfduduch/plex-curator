@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Literal
 from pydantic import BaseModel, Field
@@ -10,10 +11,12 @@ from backend.version import DEFAULT_GITHUB_REPO
 
 
 def get_app_data_dir() -> Path:
-    """Store runtime state locally (outside Google Drive) to avoid sync/SQLite locks."""
+    """Store runtime state locally (outside cloud sync folders) to avoid sync/SQLite locks."""
     override = os.environ.get("PLEX_CURATOR_DATA_DIR")
     if override:
         path = Path(override)
+    elif sys.platform == "darwin":
+        path = Path.home() / "Library" / "Application Support" / "PlexCurator"
     else:
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
@@ -102,6 +105,15 @@ class DiskSettings(BaseModel):
             "dokan",
             "winfsp",
             "cbfs",
+            "cloudstorage",
+            "fileprovider",
+            "macfuse",
+            "osxfuse",
+            "fuse-t",
+            "smbfs",
+            "afpfs",
+            "webdavfs",
+            "mobile documents",
         ]
     )
 
