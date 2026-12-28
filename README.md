@@ -73,4 +73,4 @@ chmod +x start_macos.command && ./start_macos.command
 python3 build_macos.py
 ```
 
-> **CI Automático para macOS:** o workflow [`.github/workflows/release-macos.yml`](.github/workflows/release-macos.yml) compila e testa automaticamente as versões **Apple Silicon (`arm64`)** e **Intel (`x86_64`)** diretamente nos runners `macos-14` e `macos-15-intel` do GitHub Actions (manual via *Actions → Run workflow* ou automático ao publicar uma tag `v*`).
+> **CI Automático para macOS:** o workflow [`.github/workflows/release-macos.yml`](.github/workflows/release-macos.yml) compila e testa automaticamente as versões **Apple Silicon (`arm64`)** e **Intel (`x86_64`)** diretamente nos runners `macos-15` e `macos-15-intel` do GitHub Actions (manual via *Actions → Run workflow* ou automático ao publicar uma tag `v*`).
