@@ -268,6 +268,32 @@ export function applyQualityPreset(preset: QualityPreset | string): Promise<AppC
   });
 }
 
+export function setAutoInstallUpdates(enabled: boolean): Promise<AppConfigResponse> {
+  return fetchJson<AppConfigResponse>('/api/config/preset', {
+    method: 'POST',
+    body: JSON.stringify({ auto_install_updates: enabled }),
+  });
+}
+
+export function checkForUpdates(): Promise<{
+  configured?: boolean;
+  current_version?: string;
+  latest_version?: string;
+  update_available?: boolean;
+  release_url?: string;
+  message?: string;
+}> {
+  return fetchJson('/api/update/check');
+}
+
+export function applyUpdateNow(): Promise<{
+  applied?: boolean;
+  restarting?: boolean;
+  message?: string;
+}> {
+  return fetchJson('/api/update/apply', { method: 'POST' });
+}
+
 export function completeOnboarding(payload: {
   tv_brand: 'samsung' | 'other';
   quality_preset: QualityPreset;

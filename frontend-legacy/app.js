@@ -2132,6 +2132,8 @@ async function loadConfig() {
     if (autoPickEl) autoPickEl.checked = Boolean(cfg.automation.auto_pick_best_torrent);
     document.getElementById("quick-smart-buffer").checked = cfg.automation.enable_smart_buffer;
     document.getElementById("quick-watched-cleanup").checked = cfg.automation.enable_watched_cleanup;
+    const autoInstallEl = document.getElementById("quick-auto-install-updates");
+    if (autoInstallEl) autoInstallEl.checked = cfg.updates?.auto_install_updates !== false;
 
     api("/api/system/startup")
       .then((r) => (document.getElementById("quick-win-startup").checked = Boolean(r.enabled)))
@@ -3088,6 +3090,17 @@ document.getElementById("quick-watched-cleanup").addEventListener("change", asyn
     body: JSON.stringify({ enable_watched_cleanup: e.target.checked }),
   });
   toast(e.target.checked ? "✓ Sugestões de limpeza (+2 dias) ativadas." : "Limpeza automática desativada.");
+});
+document.getElementById("quick-auto-install-updates")?.addEventListener("change", async (e) => {
+  await api("/api/config/preset", {
+    method: "POST",
+    body: JSON.stringify({ auto_install_updates: e.target.checked }),
+  });
+  toast(
+    e.target.checked
+      ? "✓ Atualização automática ativada (baixa e instala novas versões sozinho)."
+      : "✓ Atualização manual ativada (você decide quando baixar e instalar)."
+  );
 });
 document.getElementById("quick-win-startup").addEventListener("change", async (e) => {
   try {

@@ -429,3 +429,71 @@ def test_restart_cancelled_and_failed_job_resets_state_and_requeues(tmp_path: Pa
     assert restarted.final_path is None
     assert restarted.torrent_hash == "meta:newgid123"
     assert Path(restarted.staging_path).exists()
+
+
+def test_auto_install_updates_defaults_defer_and_toggle(monkeypatch):
+    import backend.app as app_mod
+    from backend.config import AppConfig
+
+    # 1. Default config enables automatic download + install
+    cfg = AppConfig()
+    assert cfg.updates.auto_install_updates is True
+    assert cfg.updates.auto_check_updates is True
+
+    # 2. Helper respects manual mode, active-download deferral, and single-attempt guard
+    called: list[str] = []
+
+    async def fake_apply(repo: str):
+        called.append(repo)
+        return {"applied": True, "restarting": False, "message": "OK"}
+
+    monkeypatch.setattr(app_mod, "is_frozen", lambda: True)
+    monkeypatch.setattr(app_mod.updater, "download_and_apply_update", fake_apply)
+    orig_last_check = app_mod.updater.last_check
+    orig_last_auto = app_mod.updater.last_auto_install_version
+    try:
+        app_mod.updater.last_check = {"update_available": True, "latest_version": "9.9.9"}
+        app_mod.updater.last_auto_install_version = None
+
+        # Manual mode -> does NOT auto-install
+        cfg_manual = AppConfig()
+        cfg_manual.updates.auto_install_updates = False
+        res_manual = asyncio.run(app_mod._maybe_auto_install_update(cfg_manual))
+        assert res_manual is None
+        assert called == []
+
+        # Active download running -> defers instead of interrupting user's download
+        monkeypatch.setattr(app_mod.db, "list_active_jobs", lambda: [object()])
+        res_deferred = asyncio.run(app_mod._maybe_auto_install_update(cfg))
+        assert res_deferred == {"deferred": True, "version": "9.9.9"}
+        assert called == []
+
+        # Idle + auto-install enabled -> downloads & installs once (no duplicate loop)
+        monkeypatch.setattr(app_mod.db, "list_active_jobs", lambda: [])
+        res_auto = asyncio.run(app_mod._maybe_auto_install_update(cfg))
+        assert res_auto is not None and res_auto["applied"] is True
+        assert len(called) == 1
+
+        # Second call for same version is a no-op
+        res_repeat = asyncio.run(app_mod._maybe_auto_install_update(cfg))
+        assert res_repeat is None
+        assert len(called) == 1
+    finally:
+        app_mod.updater.last_check = orig_last_check
+        app_mod.updater.last_auto_install_version = orig_last_auto
+
+    # 3. API preset endpoint toggles auto_install_updates cleanly
+    with TestClient(app) as client:
+        r_root = client.get("/")
+        hdr = {"X-PC-Token": r_root.cookies.get("pc_csrf")}
+        orig = client.get("/api/config").json()["updates"].get("auto_install_updates", True)
+        try:
+            r_off = client.post("/api/config/preset", headers=hdr, json={"auto_install_updates": False})
+            assert r_off.status_code == 200
+            assert r_off.json()["updates"]["auto_install_updates"] is False
+
+            r_on = client.post("/api/config/preset", headers=hdr, json={"auto_install_updates": True})
+            assert r_on.status_code == 200
+            assert r_on.json()["updates"]["auto_install_updates"] is True
+        finally:
+            client.post("/api/config/preset", headers=hdr, json={"auto_install_updates": orig})

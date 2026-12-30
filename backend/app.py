@@ -138,11 +138,49 @@ async def _maintenance_scheduler() -> None:
         await asyncio.sleep(interval_hours * 3600)
 
 
+async def _maybe_auto_install_update(cfg: AppConfig) -> Optional[dict]:
+    """
+    When `auto_install_updates` is enabled (default), automatically download,
+    verify SHA-256, and install the latest GitHub Release in packaged builds
+    once no active downloads are running.
+    """
+    if not cfg.updates.auto_install_updates or not cfg.updates.github_repo:
+        return None
+    if not is_frozen():
+        return None
+    info = updater.last_check
+    if not info or not info.get("update_available"):
+        return None
+    target_ver = str(info.get("latest_version") or "").strip()
+    if not target_ver or updater.last_auto_install_version == target_ver:
+        return None
+    if db.list_active_jobs():
+        db.log(
+            "info",
+            "update",
+            f"Atualização v{target_ver} disponível — aguardando conclusão dos downloads ativos para instalar automaticamente.",
+        )
+        return {"deferred": True, "version": target_ver}
+
+    updater.last_auto_install_version = target_ver
+    db.log("info", "update", f"Baixando e instalando atualização automática v{target_ver}...")
+    try:
+        res = await updater.download_and_apply_update(cfg.updates.github_repo)
+        db.log("info", "update", res.get("message", f"Atualização v{target_ver} iniciada."))
+        if res.get("restarting"):
+            asyncio.get_running_loop().call_later(1.2, lambda: os._exit(0))
+        return res
+    except Exception as exc:
+        db.log("warning", "update", f"Falha na atualização automática v{target_ver}: {exc}")
+        return {"applied": False, "error": str(exc)}
+
+
 async def _updater_loop() -> None:
-    """Silently check GitHub Releases + remote sources.json on startup and every 24h."""
+    """Silently check GitHub Releases + remote sources.json and auto-install when enabled."""
     await asyncio.sleep(15)
     while True:
         cfg = config_store.get()
+        deferred = False
         try:
             await updater.refresh_remote_sources(
                 github_repo=cfg.updates.github_repo,
@@ -150,9 +188,13 @@ async def _updater_loop() -> None:
             )
             if cfg.updates.auto_check_updates and cfg.updates.github_repo:
                 await updater.check_for_updates(cfg.updates.github_repo)
+                auto_res = await _maybe_auto_install_update(cfg)
+                if auto_res and auto_res.get("deferred"):
+                    deferred = True
         except Exception:
             pass
-        await asyncio.sleep(24 * 3600)
+        # If deferred due to active downloads, re-check in 5 minutes; otherwise every 24h
+        await asyncio.sleep(300 if deferred else 24 * 3600)
 
 
 async def _prewarm_disks() -> None:
@@ -958,6 +1000,8 @@ class QuickPresetRequest(BaseModel):
     enable_watched_cleanup: Optional[bool] = None
     enable_smart_buffer: Optional[bool] = None
     auto_pick_best_torrent: Optional[bool] = None
+    auto_install_updates: Optional[bool] = None
+    auto_check_updates: Optional[bool] = None
 
 
 @app.post("/api/config/preset")
@@ -982,6 +1026,10 @@ async def apply_quick_preset(req: QuickPresetRequest):
         cfg.automation.enable_smart_buffer = req.enable_smart_buffer
     if req.auto_pick_best_torrent is not None:
         cfg.automation.auto_pick_best_torrent = req.auto_pick_best_torrent
+    if req.auto_install_updates is not None:
+        cfg.updates.auto_install_updates = req.auto_install_updates
+    if req.auto_check_updates is not None:
+        cfg.updates.auto_check_updates = req.auto_check_updates
     saved = config_store.save(cfg)
     db.log("info", "config", f"Perfil rápido atualizado ({applied_preset or 'ajustes'}).")
     return _mask_config(saved)

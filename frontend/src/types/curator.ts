@@ -336,6 +336,16 @@ export interface AppStatusResponse {
   };
   windows_startup: boolean;
   system_startup?: boolean;
+  update_info?: {
+    configured?: boolean;
+    current_version?: string;
+    latest_version?: string;
+    update_available?: boolean;
+    release_name?: string;
+    release_notes?: string;
+    release_url?: string;
+    message?: string;
+  } | null;
   last_scan_at?: string | null;
   last_maintenance_at?: string | null;
   next_maintenance_at?: string | null;
@@ -403,5 +413,11 @@ export interface AppConfigResponse {
     enable_smart_buffer?: boolean;
     auto_pick_best_torrent?: boolean;
     initial_series_episodes?: number;
+  };
+  updates?: {
+    github_repo?: string;
+    auto_check_updates?: boolean;
+    auto_install_updates?: boolean;
+    remote_sources_url?: string;
   };
 }

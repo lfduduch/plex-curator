@@ -203,6 +203,7 @@ class AutoUpdater:
     def __init__(self) -> None:
         self.last_check: Optional[dict[str, Any]] = None
         self.remote_sources: Optional[dict[str, Any]] = None
+        self.last_auto_install_version: Optional[str] = None
 
     def _resolve_repo(self, github_repo: str) -> str:
         # In packaged .exe releases with a pinned official repo, never allow untrusted repo override

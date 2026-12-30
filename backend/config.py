@@ -205,6 +205,7 @@ class AutomationSettings(BaseModel):
 class UpdateSettings(BaseModel):
     github_repo: str = DEFAULT_GITHUB_REPO
     auto_check_updates: bool = True
+    auto_install_updates: bool = True  # True = baixa e instala automaticamente; False = manual
     remote_sources_url: str = ""
 
 
