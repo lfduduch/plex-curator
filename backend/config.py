@@ -64,7 +64,33 @@ class QBittorrentSettings(BaseModel):
     backup_folder_name: str = ".plex-curator-replaced"
 
 
+QualityPreset = Literal["4k_hdr", "4k_remux", "1080p", "720p"]
+
+_QUALITY_PRESET_ALIASES: dict[str, QualityPreset] = {
+    "4k": "4k_hdr",
+    "4k_hdr": "4k_hdr",
+    "samsung_4k_hdr": "4k_hdr",
+    "2160p": "4k_hdr",
+    "4k_remux": "4k_remux",
+    "max_quality": "4k_remux",
+    "remux": "4k_remux",
+    "1080p": "1080p",
+    "full_hd": "1080p",
+    "fhd": "1080p",
+    "720p": "720p",
+    "hd_720p": "720p",
+    "hd": "720p",
+}
+
+
+def normalize_quality_preset(raw: str | None) -> QualityPreset:
+    key = (raw or "").strip().lower()
+    return _QUALITY_PRESET_ALIASES.get(key, "4k_hdr")
+
+
 class QualitySettings(BaseModel):
+    quality_preset: QualityPreset = "4k_hdr"
+    preferred_resolution: Literal[2160, 1080, 720] = 2160
     prefer_2160p: bool = True
     prefer_hdr: bool = True
     block_dovi_only: bool = True  # TV Samsung rule
@@ -81,6 +107,46 @@ class QualitySettings(BaseModel):
     penalize_multi_audio: bool = True
     penalize_remux: bool = True
     prefer_original_audio: bool = True
+
+
+def infer_quality_preset(quality: QualitySettings) -> QualityPreset:
+    if quality.preferred_resolution == 720:
+        return "720p"
+    if not quality.prefer_2160p or quality.preferred_resolution == 1080:
+        return "1080p"
+    if not quality.penalize_remux:
+        return "4k_remux"
+    return "4k_hdr"
+
+
+def apply_quality_preset(cfg: "AppConfig", preset: str | None) -> QualityPreset:
+    normalized = normalize_quality_preset(preset)
+    cfg.quality.quality_preset = normalized
+    if normalized == "4k_hdr":
+        cfg.quality.preferred_resolution = 2160
+        cfg.quality.prefer_2160p = True
+        cfg.quality.prefer_hdr = True
+        cfg.quality.penalize_remux = True
+        cfg.quality.ideal_2160p_min_gb_per_hour = 3.2
+        cfg.quality.ideal_2160p_max_gb_per_hour = 9.5
+    elif normalized == "4k_remux":
+        cfg.quality.preferred_resolution = 2160
+        cfg.quality.prefer_2160p = True
+        cfg.quality.prefer_hdr = True
+        cfg.quality.penalize_remux = False
+        cfg.quality.ideal_2160p_min_gb_per_hour = 5.0
+        cfg.quality.ideal_2160p_max_gb_per_hour = 16.0
+    elif normalized == "1080p":
+        cfg.quality.preferred_resolution = 1080
+        cfg.quality.prefer_2160p = False
+        cfg.quality.prefer_hdr = False
+        cfg.quality.penalize_remux = True
+    elif normalized == "720p":
+        cfg.quality.preferred_resolution = 720
+        cfg.quality.prefer_2160p = False
+        cfg.quality.prefer_hdr = False
+        cfg.quality.penalize_remux = True
+    return normalized
 
 
 class DiskSettings(BaseModel):
@@ -163,10 +229,29 @@ class ConfigStore:
         if self.path.exists():
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
-                return AppConfig.model_validate(raw)
+                cfg = AppConfig.model_validate(raw)
+                raw_quality = raw.get("quality") if isinstance(raw, dict) else None
+                if not isinstance(raw_quality, dict) or "quality_preset" not in raw_quality:
+                    cfg.quality.quality_preset = infer_quality_preset(cfg.quality)
+                if not isinstance(raw_quality, dict) or "preferred_resolution" not in raw_quality:
+                    cfg.quality.preferred_resolution = (
+                        2160 if cfg.quality.prefer_2160p else 1080
+                    )
+                return cfg
             except Exception:
                 return AppConfig()
-        return AppConfig()
+
+        cfg = AppConfig()
+        # Apply initial quality choice written by the Windows installer (if present on fresh install)
+        install_prefs = self.path.parent / "install_preferences.json"
+        if install_prefs.exists():
+            try:
+                prefs = json.loads(install_prefs.read_text(encoding="utf-8-sig"))
+                if isinstance(prefs, dict) and prefs.get("quality_preset"):
+                    apply_quality_preset(cfg, str(prefs["quality_preset"]))
+            except Exception:
+                pass
+        return cfg
 
     def get(self) -> AppConfig:
         return self._config

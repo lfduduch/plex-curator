@@ -120,7 +120,7 @@
         return;
       }
       if (tr.embed_url && _safeHttpUrl(tr.embed_url)) {
-        box.innerHTML = `<iframe src="${esc(tr.embed_url)}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen></iframe>`;
+        box.innerHTML = `<iframe src="${esc(tr.embed_url)}" title="${esc(`Trailer de ${item.title || "vídeo"}`)}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>`;
       } else {
         box.innerHTML = `<div class="empty-state" style="height:100%; display:grid; place-items:center; border:none;">Trailer incorporado indisponível. Use o botão "Abrir no YouTube".</div>`;
       }
@@ -691,7 +691,7 @@
       actionBtns.innerHTML = `
         <button type="button" class="btn btn-primary btn-lg" id="btn-detail-download">⬇ Download</button>
         <button type="button" class="btn btn-secondary btn-lg" id="btn-detail-watch-trailer">▶ Assistir Trailer</button>`;
-      actionSub.textContent = "Buffer Inteligente: inicia pelos 3 primeiros episódios em 4K HDR; a cada episódio assistido, baixa +2 automaticamente.";
+      actionSub.textContent = "Baixa apenas o 1º episódio primeiro e pergunta se deseja enfileirar os outros 2 em ordem de prioridade (1º → 2º → 3º).";
     }
 
     const dlBtn = document.getElementById("btn-detail-download");

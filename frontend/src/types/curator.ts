@@ -171,18 +171,75 @@ export interface RichDetailsResponse {
   rating_key?: string | null;
 }
 
+export type QualityPreset = '4k_hdr' | '4k_remux' | '1080p' | '720p';
+
+export interface ParsedReleaseInfo {
+  raw_title?: string;
+  resolution?: number;
+  hdr_type?: string;
+  samsung_compatible?: boolean;
+  source?: string;
+  video_codec?: string;
+  audio_codec?: string;
+}
+
 export interface DownloadCandidate {
+  id: string;
   title: string;
+  indexer?: string;
   size_gb?: number;
   seeders?: number;
+  leechers?: number;
   resolution?: number;
   hdr_type?: string;
   score?: number;
-  source?: string;
-  magnet?: string;
-  download_url?: string;
-  recommended?: boolean;
-  rejected_reason?: string | null;
+  status?: 'recommended' | 'eligible' | 'rejected' | string;
+  rejection_reason?: string | null;
+  parsed?: ParsedReleaseInfo;
+  breakdown?: {
+    gb_per_hour?: number;
+    notes?: string[];
+  };
+  magnet_url?: string | null;
+  download_url?: string | null;
+}
+
+export interface DownloadOptionsResponse {
+  title: string;
+  year?: number | null;
+  media_type: 'movie' | 'show' | string;
+  need_key: string;
+  episode_label?: string | null;
+  initial_episodes?: number;
+  disk?: {
+    drive_root: string;
+    volume_label?: string;
+    free_gb: number;
+  } | null;
+  options: DownloadCandidate[];
+  candidates?: DownloadCandidate[];
+  total_eligible?: number;
+  error?: string | null;
+}
+
+export interface NextEpisodeOffer {
+  season: number;
+  episode: number;
+  label: string;
+  title?: string;
+}
+
+export interface StartHomeDownloadResponse {
+  media_type: 'movie' | 'show' | string;
+  title: string;
+  initial_target?: number;
+  episode_offset?: number;
+  episode_count?: number;
+  started: DownloadJob[];
+  failed: string[];
+  next_episodes_available?: NextEpisodeOffer[];
+  can_offer_next_episodes?: boolean;
+  chosen_resolution?: number | null;
 }
 
 export interface StorageFile {
@@ -233,21 +290,37 @@ export interface LibraryStorageResponse {
 
 export interface DownloadJob {
   id: number | string;
-  show_title: string;
-  episode_code?: string | null;
+  engine?: string;
   media_type?: string;
+  show_title: string;
+  show_year?: number | null;
+  season?: number;
+  episode?: number;
+  episode_title?: string;
+  episode_code?: string | null;
+  torrent_title?: string;
   release_title?: string;
   status: string;
+  download_priority?: number;
   progress?: number;
+  download_speed_mb_s?: number;
   speed_mbps?: number;
   eta_seconds?: number | null;
+  peers?: number;
+  seeders?: number;
   size_gb?: number;
+  resolution?: number;
+  hdr_type?: string;
+  error_message?: string | null;
   error?: string | null;
 }
 
 export interface AppStatusResponse {
   version: string;
+  platform?: string;
   onboarding_completed: boolean;
+  quality_preset?: QualityPreset;
+  preferred_resolution?: number;
   active_engine: string;
   embedded_backend: string;
   vpn: {
@@ -258,6 +331,7 @@ export interface AppStatusResponse {
     require_vpn: boolean;
   };
   windows_startup: boolean;
+  system_startup?: boolean;
   last_scan_at?: string | null;
   last_maintenance_at?: string | null;
   next_maintenance_at?: string | null;
@@ -304,11 +378,16 @@ export interface SearchResponse {
 }
 
 export interface AppConfigResponse {
+  onboarding_completed?: boolean;
+  tv_brand?: 'samsung' | 'other';
   plex?: { url?: string; token?: string; server_name?: string };
   quality?: {
-    preset?: string;
+    quality_preset?: QualityPreset;
+    preferred_resolution?: number;
+    prefer_2160p?: boolean;
+    prefer_hdr?: boolean;
     block_dovi_only?: boolean;
-    prefer_4k?: boolean;
+    penalize_remux?: boolean;
   };
   qbittorrent?: {
     engine?: string;
@@ -316,5 +395,9 @@ export interface AppConfigResponse {
   };
   automation?: {
     mode?: string;
+    enable_watched_cleanup?: boolean;
+    enable_smart_buffer?: boolean;
+    auto_pick_best_torrent?: boolean;
+    initial_series_episodes?: number;
   };
 }

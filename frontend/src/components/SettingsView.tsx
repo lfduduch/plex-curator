@@ -1,33 +1,26 @@
 import { useEffect, useState } from 'react';
 import { cn } from '../utils/cn';
 import { applyQualityPreset, getConfig, rediscoverPlex } from '../api/client';
-import type { AppConfigResponse, AppStatusResponse } from '../types/curator';
+import type { AppConfigResponse, AppStatusResponse, QualityPreset } from '../types/curator';
+import { QUALITY_PRESET_OPTIONS } from './OnboardingModal';
 import { toast } from './Toast';
 
 interface SettingsViewProps {
   status: AppStatusResponse | null;
   onRefreshStatus: () => void;
+  onOpenOnboarding: () => void;
 }
 
-const PRESETS = [
-  {
-    id: 'samsung_4k_hdr',
-    title: '4K HDR Balanceado (TV Samsung)',
-    desc: 'Prioriza 2160p HDR10 / HDR10+ / Híbrido, bloqueia DoVi-Only e evita Remux gigante.',
-  },
-  {
-    id: 'full_hd',
-    title: '1080p Leve & Rápido',
-    desc: 'Ideal para economizar disco e baixar mais rápido mantendo ótima nitidez em Full HD.',
-  },
-  {
-    id: 'max_quality',
-    title: 'Qualidade Máxima (4K Remux)',
-    desc: 'Sem penalidade para arquivos grandes 4K BluRay Remux quando houver espaço livre.',
-  },
-];
+function resolveActivePreset(config: AppConfigResponse | null): QualityPreset {
+  const explicit = config?.quality?.quality_preset;
+  if (explicit) return explicit;
+  if (config?.quality?.preferred_resolution === 720) return '720p';
+  if (config?.quality?.prefer_2160p === false) return '1080p';
+  if (config?.quality?.penalize_remux === false) return '4k_remux';
+  return '4k_hdr';
+}
 
-export function SettingsView({ status, onRefreshStatus }: SettingsViewProps) {
+export function SettingsView({ status, onRefreshStatus, onOpenOnboarding }: SettingsViewProps) {
   const [config, setConfig] = useState<AppConfigResponse | null>(null);
   const [savingPreset, setSavingPreset] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
@@ -36,15 +29,15 @@ export function SettingsView({ status, onRefreshStatus }: SettingsViewProps) {
     getConfig()
       .then(setConfig)
       .catch(() => {});
-  }, []);
+  }, [status?.quality_preset, status?.onboarding_completed]);
 
-  async function handleSelectPreset(presetId: string) {
+  async function handleSelectPreset(presetId: QualityPreset) {
     setSavingPreset(presetId);
     try {
-      await applyQualityPreset(presetId);
-      const updated = await getConfig();
+      const updated = await applyQualityPreset(presetId);
       setConfig(updated);
-      toast.success('Perfil de qualidade atualizado');
+      onRefreshStatus();
+      toast.success('Padrão de qualidade atualizado');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Erro ao salvar perfil');
     } finally {
@@ -65,44 +58,71 @@ export function SettingsView({ status, onRefreshStatus }: SettingsViewProps) {
     }
   }
 
-  const activePreset = config?.quality?.preset ?? 'samsung_4k_hdr';
+  const activePreset = resolveActivePreset(config);
 
   return (
     <div className="space-y-7">
-      <section>
-        <p className="font-mono-tech text-[11px] uppercase tracking-[0.2em] text-[#7454FF]">
-          Preferências &amp; Conexões
-        </p>
-        <h1 className="mt-1 font-display text-3xl leading-[1.1] text-[#F4F4F8] sm:text-4xl">
-          Ajustes do Plex Curator
-        </h1>
+      <section className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p className="font-mono-tech text-[11px] uppercase tracking-[0.2em] text-[#7454FF]">
+            Preferências &amp; Conexões
+          </p>
+          <h1 className="mt-1 font-display text-3xl leading-[1.1] text-[#F4F4F8] sm:text-4xl">
+            Ajustes do Plex Curator
+          </h1>
+        </div>
+        <button
+          type="button"
+          onClick={onOpenOnboarding}
+          className="pressable focus-ring rounded-full border border-white/15 bg-white/[0.06] px-4 py-2 text-xs font-semibold text-white hover:border-[#7454FF]/55 hover:bg-[#7454FF]/15"
+        >
+          Assistente de Instalação
+        </button>
       </section>
 
       {/* Quality Presets */}
       <section className="rounded-2xl border border-white/[0.08] bg-[#12121D] p-5 sm:p-6">
-        <h2 className="text-sm font-medium text-[#F4F4F8]">Perfil de Qualidade &amp; TV</h2>
-        <p className="mt-1 text-xs text-[#A4A6BC]">
-          Define como o ranqueador escolhe o melhor arquivo 4K HDR ou 1080p para sua TV.
-        </p>
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-medium text-[#F4F4F8]">Padrão de Qualidade &amp; TV</h2>
+            <p className="mt-1 text-xs text-[#A4A6BC]">
+              Define qual resolução o ranqueador prioriza por padrão ao baixar filmes e séries.
+            </p>
+          </div>
+          <span className="font-mono-tech text-[11px] text-[#E5A93B]">
+            Recomendado: 4K HDR (2160p)
+          </span>
+        </div>
 
-        <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
-          {PRESETS.map((preset) => {
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {QUALITY_PRESET_OPTIONS.map((preset) => {
             const active = activePreset === preset.id;
             return (
               <button
                 key={preset.id}
                 type="button"
+                aria-pressed={active}
                 disabled={savingPreset === preset.id}
                 onClick={() => void handleSelectPreset(preset.id)}
                 className={cn(
                   'pressable focus-ring flex flex-col items-start rounded-xl border p-4 text-left',
                   active
-                    ? 'border-[#7454FF]/65 bg-[#7454FF]/10'
+                    ? 'border-[#7454FF] bg-[#7454FF]/14 shadow-[0_0_0_1px_rgba(116,84,255,0.35)]'
                     : 'border-white/[0.08] bg-[#09090F] hover:border-white/20',
                 )}
               >
-                <span className="text-xs font-semibold text-[#F4F4F8]">{preset.title}</span>
-                <span className="mt-1.5 text-xs leading-relaxed text-[#A4A6BC]">{preset.desc}</span>
+                <div className="flex w-full items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#F4F4F8]">{preset.title}</span>
+                  {preset.recommended && (
+                    <span className="rounded-full border border-[#E5A93B]/45 bg-[#E5A93B]/15 px-2 py-0.5 font-mono-tech text-[9.5px] font-semibold text-[#F5C518]">
+                      Recomendado
+                    </span>
+                  )}
+                </div>
+                <span className="mt-1 font-mono-tech text-[10.5px] text-[#C4B5FD]">
+                  {preset.resolutionBadge}
+                </span>
+                <span className="mt-2 text-xs leading-relaxed text-[#A4A6BC]">{preset.desc}</span>
               </button>
             );
           })}

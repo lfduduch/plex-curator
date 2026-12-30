@@ -17,6 +17,7 @@ import {
   SparklesIcon,
 } from './components/Icons';
 import { InboxView } from './components/InboxView';
+import { OnboardingModal } from './components/OnboardingModal';
 import { PlexLibraryView } from './components/PlexLibraryView';
 import { RichDetailDrawer } from './components/RichDetailDrawer';
 import { SettingsView } from './components/SettingsView';
@@ -39,11 +40,15 @@ export function App() {
   const [selectedItem, setSelectedItem] = useState<DiscoverItem | null>(null);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
 
   async function loadStatus() {
     try {
       const s = await getStatus();
       setStatus(s);
+      if (!s.onboarding_completed) {
+        setOnboardingOpen(true);
+      }
     } catch {
       // silent
     }
@@ -299,7 +304,11 @@ export function App() {
             {tab === 'inbox' && <InboxView />}
 
             {tab === 'settings' && (
-              <SettingsView status={status} onRefreshStatus={() => void loadStatus()} />
+              <SettingsView
+                status={status}
+                onRefreshStatus={() => void loadStatus()}
+                onOpenOnboarding={() => setOnboardingOpen(true)}
+              />
             )}
           </div>
         )}
@@ -310,9 +319,23 @@ export function App() {
         item={selectedItem}
         onClose={() => setSelectedItem(null)}
         onSelectSimilar={(next) => setSelectedItem(next)}
-        onDownloadStarted={() => {
+        onDownloadStarted={(opts) => {
           void loadStatus();
-          setDownloadsOpen(true);
+          if (opts?.openDrawer !== false) {
+            setDownloadsOpen(true);
+          }
+        }}
+      />
+
+      {/* First-Run Installation & Quality Standard Setup Modal */}
+      <OnboardingModal
+        open={onboardingOpen}
+        canDismiss={Boolean(status?.onboarding_completed)}
+        onClose={() => setOnboardingOpen(false)}
+        onCompleted={() => {
+          setOnboardingOpen(false);
+          void loadStatus();
+          void loadHome(true);
         }}
       />
 

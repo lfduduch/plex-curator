@@ -189,6 +189,7 @@ class DownloadJob(BaseModel):
     selected_video_name: Optional[str] = None
     skipped_files_count: int = 0
     status: str = "queued"  # queued | inspecting | downloading | paused | paused_vpn | organizing | completed | failed | cancelled
+    download_priority: int = 0  # 1 = máxima (1º ep), 2 = segunda (2º ep), 3 = terceira (3º ep), 0 = normal
     vpn_bypass_allowed: bool = False
     progress: float = 0.0
     download_speed_mb_s: float = 0.0

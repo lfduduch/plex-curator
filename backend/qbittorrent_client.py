@@ -365,6 +365,33 @@ class QBittorrentClient:
         async with self._session(auto_launch=self.settings.auto_launch) as client:
             await self._start_torrent(client, torrent_hash)
 
+    async def apply_priority_allocations(self, allocations: list[dict[str, Any]]) -> None:
+        """Apply queue priority (topPrio) and download speed caps in qBittorrent WebUI."""
+        if not allocations or not await self.is_reachable():
+            return
+        ordered = sorted(allocations, key=lambda a: int(a.get("queue_rank", 999)))
+        try:
+            async with self._session(auto_launch=False) as client:
+                # Put in topPrio in reverse rank order so rank 1 ends up at the very top
+                for alloc in reversed(ordered):
+                    h = str(alloc.get("gid") or "").strip()
+                    if h:
+                        await client.post(
+                            f"{self.base_url}/api/v2/torrents/topPrio",
+                            data={"hashes": h},
+                        )
+                for alloc in ordered:
+                    h = str(alloc.get("gid") or "").strip()
+                    if not h:
+                        continue
+                    limit_bps = int(alloc.get("download_limit_bps", 0))
+                    await client.post(
+                        f"{self.base_url}/api/v2/torrents/setDownloadLimit",
+                        data={"hashes": h, "limit": str(limit_bps if limit_bps > 0 else 0)},
+                    )
+        except Exception:
+            pass
+
     async def filter_and_start_torrent(
         self,
         torrent_hash: str,

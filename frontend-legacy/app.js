@@ -144,6 +144,36 @@ function closeVpnConfirm(answer) {
   }
 }
 
+let _nextEpisodesResolve = null;
+
+function askQueueNextEpisodes(title, ep1Label, nextEpisodes) {
+  const modal = document.getElementById("next-episodes-modal");
+  if (!modal) return Promise.resolve(false);
+  const labels = (nextEpisodes || []).map((e) => e.label).join(" e ");
+  const titleEl = document.getElementById("next-ep-modal-title");
+  const msgEl = document.getElementById("next-ep-modal-msg");
+  const yesBtn = document.getElementById("btn-next-ep-yes");
+  if (titleEl) titleEl.textContent = `📺 ${title} (${ep1Label}) iniciado!`;
+  if (msgEl) {
+    msgEl.textContent = `O primeiro episódio já está baixando com prioridade máxima. Quer já deixar baixando os outros ${nextEpisodes.length} episódios (${labels})?`;
+  }
+  if (yesBtn) yesBtn.textContent = `⬇ Sim, baixar ${labels}`;
+  modal.classList.remove("hidden");
+  return new Promise((resolve) => {
+    _nextEpisodesResolve = resolve;
+  });
+}
+
+function closeNextEpisodesModal(answer) {
+  const modal = document.getElementById("next-episodes-modal");
+  if (modal) modal.classList.add("hidden");
+  if (_nextEpisodesResolve) {
+    const fn = _nextEpisodesResolve;
+    _nextEpisodesResolve = null;
+    fn(Boolean(answer));
+  }
+}
+
 function formatEta(seconds) {
   if (seconds == null || seconds <= 0) return "";
   const s = Math.round(seconds);
@@ -1052,7 +1082,7 @@ async function openDownloadPickerModal(item, triggerBtn = null) {
       : "";
     subEl.textContent =
       item.media_type === "show"
-        ? `Escolha a qualidade para começar (${res.episode_label || "S01E01"} + próximos episódios) · ${diskNote}`
+        ? `Baixa primeiro o ${res.episode_label || "S01E01"} (os próximos 2 episódios são opcionais) · ${diskNote}`
         : `As ${opts.length} melhores versões compatíveis com suas regras · ${diskNote}`;
 
     if (!opts.length) {
@@ -1113,6 +1143,9 @@ async function executeDirectDownload(btn, item, opts = {}) {
         chosen_candidate_id: opts.chosenCandidateId || null,
         chosen_need_key: opts.chosenNeedKey || null,
         remember_auto_pick: Boolean(opts.rememberAutoPick),
+        episode_count: opts.episodeCount ?? 1,
+        episode_offset: opts.episodeOffset ?? 0,
+        preferred_resolution: opts.preferredResolution ?? null,
       }),
     });
     if (opts.rememberAutoPick && state.config?.automation) {
@@ -1123,14 +1156,41 @@ async function executeDirectDownload(btn, item, opts = {}) {
     const started = (res.started || []).length;
     const failed = res.failed || [];
     if (started > 0) {
+      const isFollowUp = (opts.episodeOffset ?? 0) > 0;
       toast(
         item.media_type === "movie"
           ? `🎬 Download iniciado: ${item.title}`
-          : `📺 ${started} episódio(s) de ${item.title} iniciados (Buffer +2 ativo)!`
+          : isFollowUp
+          ? `📺 +${started} episódio(s) de ${item.title} na fila (Prioridade: 1º → 2º → 3º)!`
+          : `📺 ${item.title} — Episódio 1 iniciado com prioridade máxima!`
       );
       if (btn) btn.textContent = "✓ Baixando";
       closeDownloadPicker();
       await loadDownloads(true);
+
+      if (
+        !isFollowUp &&
+        item.media_type === "show" &&
+        res.can_offer_next_episodes &&
+        (res.next_episodes_available || []).length > 0
+      ) {
+        const ep1 = res.started[0];
+        const ep1Label =
+          ep1 && ep1.season != null && ep1.episode != null
+            ? `S${String(ep1.season).padStart(2, "0")}E${String(ep1.episode).padStart(2, "0")}`
+            : "S01E01";
+        const wantMore = await askQueueNextEpisodes(item.title, ep1Label, res.next_episodes_available);
+        if (wantMore) {
+          await executeDirectDownload(null, item, {
+            allowWithoutVpn,
+            episodeOffset: 1,
+            episodeCount: res.next_episodes_available.length,
+            preferredResolution: res.chosen_resolution || null,
+          });
+          return;
+        }
+      }
+
       openDownloadsDrawer();
     } else {
       toast(`Nenhum download iniciado: ${failed.join(" · ") || "sem torrent compatível"}`, "err");
@@ -1851,6 +1911,12 @@ function renderDownloadsDrawer() {
           : "";
 
       const engBadge = j.engine === "embedded" ? "⚡ libtorrent" : "qBittorrent";
+      const prioBadge =
+        isActive && j.download_priority > 0
+          ? j.download_priority === 1
+            ? `<span class="pill pill-amber">★ 1ª Prioridade (Máxima)</span>`
+            : `<span class="pill pill-purple">${j.download_priority}ª Prioridade</span>`
+          : "";
 
       return `
         <div class="card" style="padding:14px 16px;">
@@ -1859,6 +1925,7 @@ function renderDownloadsDrawer() {
               <div style="font-weight:800; font-size:14.5px;">${esc(j.show_title)} <span class="muted">— ${epCode}</span></div>
               <div class="row gap-xs wrap" style="margin-top:6px;">
                 ${statusPill(j.status)}
+                ${prioBadge}
                 ${resPill(j.resolution)}
                 ${hdrPill(j.hdr_type)}
                 <span class="pill pill-muted">${j.size_gb.toFixed(2)} GB</span>
@@ -2021,12 +2088,17 @@ async function loadConfig() {
     const cfg = await api("/api/config");
     state.config = cfg;
 
-    let activePreset = "samsung_4k_hdr";
-    if (!cfg.quality.prefer_2160p) activePreset = "full_hd";
-    else if (!cfg.quality.penalize_remux) activePreset = "max_quality";
+    let activePreset = cfg.quality.quality_preset || "4k_hdr";
+    if (!cfg.quality.quality_preset) {
+      if (cfg.quality.preferred_resolution === 720) activePreset = "720p";
+      else if (!cfg.quality.prefer_2160p) activePreset = "1080p";
+      else if (!cfg.quality.penalize_remux) activePreset = "4k_remux";
+    }
     document.querySelectorAll("#quality-preset-grid .preset-card").forEach((c) => {
       c.classList.toggle("active", c.dataset.preset === activePreset);
     });
+    const wizQualityEl = document.getElementById("wiz-quality");
+    if (wizQualityEl) wizQualityEl.value = activePreset;
 
     document.getElementById("quick-samsung-tv").checked = cfg.quality.block_dovi_only;
     document.getElementById("quick-engine-select").value = cfg.qbittorrent.engine || "auto";
@@ -2919,6 +2991,13 @@ document.getElementById("quick-require-vpn").addEventListener("change", async (e
   await loadDownloads(true);
 });
 
+document.getElementById("btn-next-ep-no")?.addEventListener("click", () => closeNextEpisodesModal(false));
+document.getElementById("btn-close-next-ep")?.addEventListener("click", () => closeNextEpisodesModal(false));
+document.getElementById("btn-next-ep-yes")?.addEventListener("click", () => closeNextEpisodesModal(true));
+document.getElementById("next-episodes-modal")?.addEventListener("click", (e) => {
+  if (e.target.id === "next-episodes-modal") closeNextEpisodesModal(false);
+});
+
 document.getElementById("btn-vpn-cancel").addEventListener("click", () => closeVpnConfirm(false));
 document.getElementById("btn-close-vpn-modal").addEventListener("click", () => closeVpnConfirm(false));
 document.getElementById("btn-vpn-proceed").addEventListener("click", () => closeVpnConfirm(true));
@@ -3078,6 +3157,7 @@ document.addEventListener("keydown", (e) => {
     document.getElementById("library-modal").classList.add("hidden");
     document.getElementById("switch-modal").classList.add("hidden");
     document.getElementById("onboarding-modal").classList.add("hidden");
+    closeNextEpisodesModal(false);
     closeVpnConfirm(false);
   }
 });

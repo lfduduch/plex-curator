@@ -431,6 +431,28 @@ class EmbeddedAria2Engine:
         except Exception:
             pass
 
+    async def apply_priority_allocations(self, allocations: list[dict[str, Any]]) -> None:
+        """Apply queue position & download speed limits in aria2c to enforce Ep 1 > Ep 2 > Ep 3 priority."""
+        if not allocations:
+            return
+        ordered = sorted(allocations, key=lambda a: int(a.get("queue_rank", 999)))
+        for idx, alloc in enumerate(ordered):
+            clean_gid = str(alloc.get("gid") or "").replace("meta:", "", 1).strip()
+            if not clean_gid:
+                continue
+            limit_bps = int(alloc.get("download_limit_bps", 0))
+            try:
+                await self._rpc(
+                    "aria2.changeOption",
+                    [clean_gid, {"max-download-limit": str(limit_bps if limit_bps > 0 else 0)}],
+                )
+            except Exception:
+                pass
+            try:
+                await self._rpc("aria2.changePosition", [clean_gid, idx, "POS_SET"])
+            except Exception:
+                pass
+
     async def force_remove(self, gid: str, staging_dir: Optional[str] = None) -> None:
         """Immediately stop/remove a download from aria2c and clean up orphaned partial files in staging."""
         clean_gid = gid.replace("meta:", "", 1).strip()

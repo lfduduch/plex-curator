@@ -192,10 +192,12 @@ def score_candidate(
     # --- Weighted Scoring (Total ~100 pts) ---
 
     # 1. Resolution (max 30 pts)
-    res_map = {2160: 30.0, 1080: 20.0, 720: 10.0, 480: 3.0}
-    if not cfg.prefer_2160p:
-        res_map[1080] = 28.0
-        res_map[2160] = 26.0
+    if cfg.preferred_resolution == 720:
+        res_map = {720: 30.0, 1080: 22.0, 2160: 14.0, 480: 8.0}
+    elif not cfg.prefer_2160p or cfg.preferred_resolution == 1080:
+        res_map = {1080: 30.0, 2160: 24.0, 720: 14.0, 480: 4.0}
+    else:
+        res_map = {2160: 30.0, 1080: 20.0, 720: 10.0, 480: 3.0}
     resolution_score = res_map.get(parsed.resolution, 5.0)
     notes.append(f"Resolução {parsed.resolution}p" if parsed.resolution else "Resolução não identificada")
 

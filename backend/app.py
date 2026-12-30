@@ -19,7 +19,7 @@ import httpx
 from pydantic import BaseModel
 
 from backend.autodetect import autodetect_and_apply
-from backend.config import AppConfig, ConfigStore
+from backend.config import AppConfig, ConfigStore, apply_quality_preset, infer_quality_preset
 from backend.database import Database
 from backend.discover_client import HomeDiscoverService
 from backend.models import EpisodeNeed, TorrentCandidate
@@ -316,7 +316,9 @@ async def _security_headers_middleware(request, call_next):
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
-    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    # YouTube embedded players require a valid origin Referer (strict-origin-when-cross-origin);
+    # 'no-referrer' triggers YouTube Error 153 ("Video player configuration error").
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     response.headers.setdefault("Content-Security-Policy", _CSP_HEADER)
     return response
@@ -359,6 +361,8 @@ async def get_status():
         "version": APP_VERSION,
         "platform": get_platform_name(),
         "onboarding_completed": cfg.onboarding_completed or bool(cfg.plex.token.strip()),
+        "quality_preset": cfg.quality.quality_preset,
+        "preferred_resolution": cfg.quality.preferred_resolution,
         "active_engine": active_engine,
         "embedded_backend": getattr(orchestrator.embedded_engine, "engine_backend", "aria2"),
         "vpn": {
@@ -427,6 +431,13 @@ async def update_config(new_cfg: AppConfig):
     # Security: in packaged .exe releases with a pinned official repo, lock github_repo against tampering
     if is_frozen() and DEFAULT_GITHUB_REPO:
         new_cfg.updates.github_repo = DEFAULT_GITHUB_REPO
+
+    # Keep quality_preset & preferred_resolution synchronized if edited in advanced settings
+    if not new_cfg.quality.prefer_2160p and new_cfg.quality.preferred_resolution == 2160:
+        new_cfg.quality.preferred_resolution = 1080
+    elif new_cfg.quality.prefer_2160p and new_cfg.quality.preferred_resolution != 2160:
+        new_cfg.quality.preferred_resolution = 2160
+    new_cfg.quality.quality_preset = infer_quality_preset(new_cfg.quality)
 
     saved = config_store.save(new_cfg)
     db.log("info", "config", "Configurações atualizadas.")
@@ -576,7 +587,7 @@ async def poll_plex_oauth(pin_id: int):
 
 class OnboardingCompleteRequest(BaseModel):
     tv_brand: str = "samsung"  # "samsung" | "other"
-    quality_preset: str = "4k_hdr"  # "4k_hdr" | "1080p"
+    quality_preset: str = "4k_hdr"  # "4k_hdr" | "4k_remux" | "1080p" | "720p" (plus legacy aliases)
     enable_cleanup: bool = True
     download_engine: str = "auto"  # "auto" | "embedded" | "qbittorrent"
     enable_windows_startup: bool = True
@@ -588,8 +599,7 @@ async def complete_onboarding(req: OnboardingCompleteRequest):
     cfg = config_store.get()
     cfg.tv_brand = "samsung" if req.tv_brand == "samsung" else "other"
     cfg.quality.block_dovi_only = cfg.tv_brand == "samsung"
-    cfg.quality.prefer_2160p = req.quality_preset == "4k_hdr"
-    cfg.quality.prefer_hdr = req.quality_preset == "4k_hdr"
+    applied_preset = apply_quality_preset(cfg, req.quality_preset)
     cfg.automation.enable_watched_cleanup = req.enable_cleanup
     if req.download_engine in ("auto", "embedded", "qbittorrent"):
         cfg.qbittorrent.engine = req.download_engine
@@ -603,7 +613,7 @@ async def complete_onboarding(req: OnboardingCompleteRequest):
     except Exception:
         pass
 
-    db.log("info", "config", f"Configuração inicial concluída (TV: {cfg.tv_brand}, Qualidade: {req.quality_preset}, Motor: {cfg.qbittorrent.engine}).")
+    db.log("info", "config", f"Configuração inicial concluída (TV: {cfg.tv_brand}, Qualidade: {applied_preset}, Motor: {cfg.qbittorrent.engine}).")
     return {"ok": True, "config": _mask_config(cfg)}
 
 
@@ -928,7 +938,8 @@ async def get_smart_inbox():
 
 
 class QuickPresetRequest(BaseModel):
-    quality_preset: Optional[str] = None  # "samsung_4k_hdr" | "full_hd" | "max_quality"
+    quality_preset: Optional[str] = None  # "4k_hdr" | "4k_remux" | "1080p" | "720p" (plus legacy aliases)
+    preset: Optional[str] = None          # Backward-compatible alias for quality_preset
     tv_brand: Optional[str] = None        # "samsung" | "other"
     download_engine: Optional[str] = None  # "auto" | "embedded" | "qbittorrent"
     mode: Optional[str] = None            # "auto" | "manual"
@@ -944,22 +955,10 @@ async def apply_quick_preset(req: QuickPresetRequest):
     if req.tv_brand in ("samsung", "other"):
         cfg.tv_brand = req.tv_brand
         cfg.quality.block_dovi_only = req.tv_brand == "samsung"
-    if req.quality_preset == "samsung_4k_hdr":
-        cfg.quality.prefer_2160p = True
-        cfg.quality.prefer_hdr = True
-        cfg.quality.penalize_remux = True
-        cfg.quality.ideal_2160p_min_gb_per_hour = 3.2
-        cfg.quality.ideal_2160p_max_gb_per_hour = 9.5
-    elif req.quality_preset == "full_hd":
-        cfg.quality.prefer_2160p = False
-        cfg.quality.prefer_hdr = False
-        cfg.quality.penalize_remux = True
-    elif req.quality_preset == "max_quality":
-        cfg.quality.prefer_2160p = True
-        cfg.quality.prefer_hdr = True
-        cfg.quality.penalize_remux = False
-        cfg.quality.ideal_2160p_min_gb_per_hour = 5.0
-        cfg.quality.ideal_2160p_max_gb_per_hour = 16.0
+    requested_preset = req.quality_preset or req.preset
+    applied_preset: Optional[str] = None
+    if requested_preset:
+        applied_preset = apply_quality_preset(cfg, requested_preset)
     if req.download_engine in ("auto", "embedded", "qbittorrent"):
         cfg.qbittorrent.engine = req.download_engine
     if req.require_vpn is not None:
@@ -973,8 +972,8 @@ async def apply_quick_preset(req: QuickPresetRequest):
     if req.auto_pick_best_torrent is not None:
         cfg.automation.auto_pick_best_torrent = req.auto_pick_best_torrent
     saved = config_store.save(cfg)
-    db.log("info", "config", f"Perfil rápido atualizado ({req.quality_preset or 'ajustes'}).")
-    return saved.model_dump()
+    db.log("info", "config", f"Perfil rápido atualizado ({applied_preset or 'ajustes'}).")
+    return _mask_config(saved)
 
 
 # --- Disks & Benchmarks ---
@@ -1263,6 +1262,9 @@ class HomeDownloadRequest(BaseModel):
     chosen_candidate_id: Optional[str] = None
     chosen_need_key: Optional[str] = None
     remember_auto_pick: bool = False
+    episode_count: Optional[int] = None
+    episode_offset: int = 0
+    preferred_resolution: Optional[int] = None
 
 
 @app.post("/api/home/download-options")
@@ -1294,6 +1296,9 @@ async def start_home_download(req: HomeDownloadRequest):
             allow_without_vpn=req.allow_without_vpn,
             chosen_candidate_id=req.chosen_candidate_id,
             chosen_need_key=req.chosen_need_key,
+            episode_count=req.episode_count,
+            episode_offset=req.episode_offset,
+            preferred_resolution=req.preferred_resolution,
         )
     except VpnRequiredError as exc:
         _raise_vpn_conflict(exc)

@@ -65,6 +65,7 @@ class Database:
                     selected_video_name TEXT,
                     skipped_files_count INTEGER DEFAULT 0,
                     status TEXT NOT NULL,
+                    download_priority INTEGER DEFAULT 0,
                     vpn_bypass_allowed INTEGER DEFAULT 0,
                     progress REAL DEFAULT 0,
                     download_speed_mb_s REAL DEFAULT 0,
@@ -149,6 +150,8 @@ class Database:
                 conn.execute("ALTER TABLE download_jobs ADD COLUMN seeders INTEGER DEFAULT 0")
             if "vpn_bypass_allowed" not in cols:
                 conn.execute("ALTER TABLE download_jobs ADD COLUMN vpn_bypass_allowed INTEGER DEFAULT 0")
+            if "download_priority" not in cols:
+                conn.execute("ALTER TABLE download_jobs ADD COLUMN download_priority INTEGER DEFAULT 0")
             c_cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(cleanup_queue)").fetchall()
@@ -218,7 +221,7 @@ class Database:
                 """
                 SELECT * FROM download_jobs
                 WHERE status IN ('queued', 'inspecting', 'downloading', 'paused', 'paused_vpn', 'organizing')
-                ORDER BY created_at ASC
+                ORDER BY CASE WHEN download_priority > 0 THEN download_priority ELSE 999 END ASC, created_at ASC
                 """
             ).fetchall()
             return [DownloadJob(**dict(r)) for r in rows]

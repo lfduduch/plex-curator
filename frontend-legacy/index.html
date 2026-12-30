@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
   <title>Plex Curator — Curadoria 4K HDR para Plex</title>
   <link rel="stylesheet" href="/static/styles.css?v=36" />
 </head>
@@ -242,17 +243,21 @@
               </div>
             </div>
             <div class="preset-grid" id="quality-preset-grid">
-              <button type="button" class="preset-card" data-preset="samsung_4k_hdr">
-                <div class="preset-card-title">⭐ 4K HDR Balanceado (TV Samsung)</div>
+              <button type="button" class="preset-card" data-preset="4k_hdr">
+                <div class="preset-card-title">⭐ 4K HDR Balanceado (Recomendado)</div>
                 <div class="preset-card-desc">Prioriza 2160p HDR10 / HDR10+ / Híbrido, bloqueia DoVi-Only, evita Remux gigante e áudio dublado extra.</div>
               </button>
-              <button type="button" class="preset-card" data-preset="full_hd">
-                <div class="preset-card-title">🪶 1080p Leve &amp; Rápido</div>
+              <button type="button" class="preset-card" data-preset="4k_remux">
+                <div class="preset-card-title">💎 4K Qualidade Máxima (Remux)</div>
+                <div class="preset-card-desc">Sem penalidade para arquivos grandes 4K BluRay Remux quando houver espaço livre.</div>
+              </button>
+              <button type="button" class="preset-card" data-preset="1080p">
+                <div class="preset-card-title">🪶 1080p Full HD (Leve &amp; Rápido)</div>
                 <div class="preset-card-desc">Ideal para economizar disco e baixar mais rápido mantendo ótima nitidez em Full HD.</div>
               </button>
-              <button type="button" class="preset-card" data-preset="max_quality">
-                <div class="preset-card-title">💎 Qualidade Máxima (4K Remux)</div>
-                <div class="preset-card-desc">Sem penalidade para arquivos grandes 4K BluRay Remux quando houver espaço livre.</div>
+              <button type="button" class="preset-card" data-preset="720p">
+                <div class="preset-card-title">📦 720p HD Compacto</div>
+                <div class="preset-card-desc">Economia máxima de espaço em disco e consumo de banda para bibliotecas leves.</div>
               </button>
             </div>
             <div class="toggle-row" style="margin-top:12px;">
@@ -671,9 +676,10 @@
             </label>
             <label class="field">Qualidade Preferida
               <select id="wiz-quality">
-                <option value="samsung_4k_hdr">4K HDR Balanceado (Recomendado)</option>
-                <option value="full_hd">1080p Leve</option>
-                <option value="max_quality">Qualidade Máxima (4K Remux)</option>
+                <option value="4k_hdr" selected>4K HDR Balanceado — 2160p (Recomendado)</option>
+                <option value="4k_remux">4K Qualidade Máxima (Remux)</option>
+                <option value="1080p">1080p Full HD (Leve e rápido)</option>
+                <option value="720p">720p HD (Economia máxima)</option>
               </select>
             </label>
           </div>
@@ -723,6 +729,31 @@
     </div>
   </div>
 
+  <!-- ==================== NEXT 2 EPISODES OPTIONAL PROMPT MODAL ==================== -->
+  <div class="modal-backdrop hidden" id="next-episodes-modal">
+    <div class="modal-dialog" style="max-width:520px;">
+      <div class="modal-header">
+        <div>
+          <h3 id="next-ep-modal-title" style="margin:0; font-size:19px;">📺 Episódio 1 em download!</h3>
+          <div class="muted" style="font-size:12.5px; margin-top:3px;">Prioridade máxima no 1º episódio</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-close-next-ep">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="next-ep-modal-msg" style="margin:0 0 10px; font-size:14px; line-height:1.6; color:var(--text-soft);">
+          Deseja já deixar baixando os outros 2 episódios?
+        </p>
+        <div class="muted" style="font-size:12px; padding:10px 12px; border-radius:10px; background:rgba(255,255,255,0.04);">
+          Ordem de prioridade automática: <strong>1º Episódio (Máxima) → 2º Episódio → 3º Episódio</strong>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="btn-next-ep-no">Não, só o Episódio 1</button>
+        <button type="button" class="btn btn-primary" id="btn-next-ep-yes">⬇ Sim, baixar Ep 2 e Ep 3</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ==================== VPN CONFIRMATION MODAL ==================== -->
   <div class="modal-backdrop hidden" id="vpn-confirm-modal">
     <div class="modal-dialog" style="max-width:500px;">
@@ -745,7 +776,7 @@
     </div>
   </div>
 
-  <script src="/static/js/detail.js?v=39"></script>
+  <script src="/static/js/detail.js?v=40"></script>
   <script src="/static/app.js?v=39"></script>
 </body>
 </html>

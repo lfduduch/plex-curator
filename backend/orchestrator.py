@@ -48,6 +48,85 @@ _QB_COMPLETE_STATES = {
     "checkingup",
 }
 
+_ACTIVE_PRIORITY_STATUSES = {"queued", "inspecting", "downloading"}
+
+
+def compute_priority_allocations(active_jobs: list[DownloadJob]) -> list[dict[str, Any]]:
+    """
+    Pure priority scheduler for concurrent episode downloads:
+    - Groups active (non-paused) series jobs by show_title.
+    - Orders episodes by explicit `download_priority` (1 = highest, 2 = second, 3 = third),
+      then by `(season, episode, created_at)`.
+    - Highest active rank (effective rank 1, e.g. Ep 1 while downloading, or Ep 2 once Ep 1 finishes/pauses)
+      gets MAXIMUM priority: unlimited bandwidth (`download_limit_bps = 0`), max connections (160),
+      queue top (`queue_rank = 1`), and highest file priority (7).
+    - Effective rank 2 gets 2nd priority (conservative share so it never starves rank 1).
+    - Effective rank 3+ gets 3rd priority (lowest background trickle until earlier episodes finish).
+    """
+    by_show: dict[str, list[DownloadJob]] = {}
+    for job in active_jobs:
+        if job.status not in _ACTIVE_PRIORITY_STATUSES or not job.torrent_hash:
+            continue
+        if job.media_type != "show" and job.download_priority <= 0:
+            continue
+        show_key = (job.show_title or "").strip().lower()
+        by_show.setdefault(show_key, []).append(job)
+
+    allocations: list[dict[str, Any]] = []
+    for _, show_jobs in by_show.items():
+        # Only throttle/prioritize when there are prioritized jobs or multiple concurrent episodes
+        if len(show_jobs) == 1 and show_jobs[0].download_priority <= 0:
+            continue
+        ordered = sorted(
+            show_jobs,
+            key=lambda j: (
+                j.download_priority if j.download_priority > 0 else 999,
+                j.season,
+                j.episode,
+                j.created_at,
+            ),
+        )
+        lead_speed_mb_s = float(ordered[0].download_speed_mb_s or 0.0)
+        for idx, job in enumerate(ordered):
+            effective_rank = idx + 1
+            if effective_rank == 1:
+                limit_bps = 0  # Unlimited — maximum priority
+                max_conns = 160
+                file_prio = 7
+            elif effective_rank == 2:
+                # 2nd priority: modest share that never starves Episode 1
+                if lead_speed_mb_s >= 0.5:
+                    limit_bps = max(512 * 1024, int(lead_speed_mb_s * 0.30 * 1024 * 1024))
+                else:
+                    limit_bps = 512 * 1024  # 512 KB/s while Ep 1 is connecting/ramping up
+                max_conns = 48
+                file_prio = 4
+            else:
+                # 3rd priority (and beyond): lowest background trickle until earlier episodes complete
+                if lead_speed_mb_s >= 0.5:
+                    limit_bps = max(128 * 1024, int(lead_speed_mb_s * 0.10 * 1024 * 1024))
+                else:
+                    limit_bps = 128 * 1024  # 128 KB/s
+                max_conns = 20
+                file_prio = 2
+
+            allocations.append(
+                {
+                    "job_id": job.id,
+                    "engine": job.engine,
+                    "gid": job.torrent_hash,
+                    "show_title": job.show_title,
+                    "season": job.season,
+                    "episode": job.episode,
+                    "declared_priority": job.download_priority,
+                    "queue_rank": effective_rank,
+                    "download_limit_bps": limit_bps,
+                    "max_connections": max_conns,
+                    "file_priority": file_prio,
+                }
+            )
+    return allocations
+
 
 def compute_buffer_episodes_to_download(
     aired_episodes: list[dict],
@@ -575,11 +654,17 @@ class CuratorOrchestrator:
         allow_without_vpn: bool = False,
         chosen_candidate_id: Optional[str] = None,
         chosen_need_key: Optional[str] = None,
+        episode_count: Optional[int] = None,
+        episode_offset: int = 0,
+        preferred_resolution: Optional[int] = None,
     ) -> dict[str, Any]:
         """
-        Launch download directly from a Home poster modal:
-        - Movie: searches best 2160p HDR Samsung-compatible full movie and downloads to best Movie library disk.
-        - Series: downloads ONLY the first 3 episodes (S01E01..S01E03) and registers the show for the smart +2 buffer.
+        Launch download directly from a Home/Detail view:
+        - Movie: searches best compatible full movie and downloads to best Movie library disk.
+        - Series: by default downloads ONLY the 1st episode (priority 1) and returns metadata so
+          the UI can ask if the user wants to queue the next 2 episodes (priority 2 & 3).
+          When downloading multiple episodes (e.g. Ep 1..3 at once or Ep 2..3 follow-up),
+          strict download priority is enforced: Ep 1 (max) > Ep 2 > Ep 3.
         """
         self._assert_vpn_ready(allow_without_vpn=allow_without_vpn)
         cfg = self.config_store.get()
@@ -643,19 +728,25 @@ class CuratorOrchestrator:
                 "failed": failed_items,
             }
 
-        # Series: download ONLY the first N episodes (default 3: S01E01, S01E02, S01E03)
-        initial_count = max(1, cfg.automation.initial_series_episodes)
+        # Series: first episode only by default; next 2 episodes optional (with strict priority 1 > 2 > 3)
+        initial_window = max(3, cfg.automation.initial_series_episodes)
+        safe_offset = max(0, int(episode_offset))
+        target_count = max(1, int(episode_count)) if episode_count is not None else 1
+
         bundle = await self.tvmaze.get_show_bundle(title=title, year=year, imdb_id=imdb_id)
         resolved_imdb = bundle.get("imdb_id") or imdb_id
         resolved_aliases = bundle.get("aliases") or []
         aired_eps = bundle.get("episodes") or []
+        pool_size = max(initial_window, safe_offset + target_count)
         if aired_eps:
-            first_eps = sorted(aired_eps, key=lambda e: (e["season"], e["episode"]))[:initial_count]
+            initial_pool = sorted(aired_eps, key=lambda e: (e["season"], e["episode"]))[:pool_size]
         else:
-            first_eps = [
+            initial_pool = [
                 {"season": 1, "episode": i, "title": f"Episode {i}", "runtime_minutes": 48.0}
-                for i in range(1, initial_count + 1)
+                for i in range(1, pool_size + 1)
             ]
+
+        selected_eps = initial_pool[safe_offset : safe_offset + target_count]
 
         series_key = f"title:{title.lower().strip()}"
         self.db.upsert_tracked_series(
@@ -673,31 +764,35 @@ class CuratorOrchestrator:
         except Exception:
             pass
 
-        # Build EpisodeNeed objects for missing initial episodes and analyze them IN PARALLEL
-        needs_to_analyze: list[EpisodeNeed] = []
-        for ep in first_eps:
+        # Build EpisodeNeed objects along with their explicit priority rank (1 = Ep 1, 2 = Ep 2, 3 = Ep 3)
+        needs_with_priority: list[tuple[EpisodeNeed, int]] = []
+        for rel_idx, ep in enumerate(selected_eps):
             s_num = int(ep["season"])
             e_num = int(ep["episode"])
+            prio_rank = safe_offset + rel_idx + 1
             if self.db.has_active_job_for_episode(title, s_num, e_num):
                 failed_items.append(f"S{s_num:02d}E{e_num:02d}: já está em download")
                 continue
-            needs_to_analyze.append(
-                EpisodeNeed(
-                    media_type="show",
-                    show_title=title,
-                    show_year=year,
-                    show_aliases=list(resolved_aliases),
-                    show_rating_key=series_key,
-                    library_section_id=sec_id,
-                    library_title=sec_title,
-                    season=s_num,
-                    episode=e_num,
-                    episode_title=ep.get("title", ""),
-                    air_date=ep.get("air_date"),
-                    runtime_minutes=float(ep.get("runtime_minutes") or 48.0),
-                    need_type="buffer",
-                    reason=f"Download inicial pela Home (primeiros {initial_count} episódios)",
-                    imdb_id=resolved_imdb,
+            needs_with_priority.append(
+                (
+                    EpisodeNeed(
+                        media_type="show",
+                        show_title=title,
+                        show_year=year,
+                        show_aliases=list(resolved_aliases),
+                        show_rating_key=series_key,
+                        library_section_id=sec_id,
+                        library_title=sec_title,
+                        season=s_num,
+                        episode=e_num,
+                        episode_title=ep.get("title", ""),
+                        air_date=ep.get("air_date"),
+                        runtime_minutes=float(ep.get("runtime_minutes") or 48.0),
+                        need_type="buffer",
+                        reason=f"Download inicial pela Home (prioridade {prio_rank})",
+                        imdb_id=resolved_imdb,
+                    ),
+                    prio_rank,
                 )
             )
 
@@ -707,36 +802,58 @@ class CuratorOrchestrator:
                 (c for c in chosen_analysis.candidates if c.id == chosen_candidate_id and c.status != "rejected"),
                 None,
             )
-            if (chosen_analysis and chosen_candidate_id)
+            if (chosen_analysis and chosen_candidate_id and safe_offset == 0)
             else None
         )
-        preferred_res = chosen_ep1_cand.parsed.resolution if chosen_ep1_cand else None
+        effective_pref_res = (
+            preferred_resolution
+            or (chosen_ep1_cand.parsed.resolution if chosen_ep1_cand else None)
+        )
+
+        # Avoid re-analyzing Ep 1 if we already have the exact cached analysis from the picker
+        async def _analyze_or_reuse(idx_ep: int, need: EpisodeNeed) -> AnalysisResult:
+            if (
+                idx_ep == 0
+                and safe_offset == 0
+                and chosen_analysis is not None
+                and chosen_analysis.need.season == need.season
+                and chosen_analysis.need.episode == need.episode
+            ):
+                return chosen_analysis
+            return await self.analyze_need(need)
 
         analyses = (
-            await asyncio.gather(*(self.analyze_need(n) for n in needs_to_analyze))
-            if needs_to_analyze
+            await asyncio.gather(
+                *(_analyze_or_reuse(i, pair[0]) for i, pair in enumerate(needs_with_priority))
+            )
+            if needs_with_priority
             else []
         )
-        for idx_ep, (need, analysis) in enumerate(zip(needs_to_analyze, analyses)):
+
+        chosen_resolution_out: Optional[int] = effective_pref_res
+        for idx_ep, ((need, prio_rank), analysis) in enumerate(zip(needs_with_priority, analyses)):
             cand_to_use = analysis.recommended
-            if idx_ep == 0 and chosen_ep1_cand is not None:
+            if idx_ep == 0 and safe_offset == 0 and chosen_ep1_cand is not None:
                 cand_to_use = chosen_ep1_cand
-            elif preferred_res and analysis.candidates:
+            elif effective_pref_res and analysis.candidates:
                 same_res = [
                     c
                     for c in analysis.candidates
-                    if c.status != "rejected" and c.parsed.resolution == preferred_res
+                    if c.status != "rejected" and c.parsed.resolution == effective_pref_res
                 ]
                 if same_res:
                     cand_to_use = same_res[0]
 
             if cand_to_use and analysis.disk_selection and analysis.disk_selection.selected:
+                if chosen_resolution_out is None and cand_to_use.parsed.resolution:
+                    chosen_resolution_out = cand_to_use.parsed.resolution
                 try:
                     job = await self.start_download(
                         need=need,
                         candidate=cand_to_use,
                         disk=analysis.disk_selection.selected,
                         allow_without_vpn=allow_without_vpn,
+                        download_priority=prio_rank,
                     )
                     started_jobs.append(job.model_dump())
                 except Exception as exc:
@@ -749,18 +866,43 @@ class CuratorOrchestrator:
                     + (analysis.error or "nenhum torrent compatível encontrado")
                 )
 
+        # Enforce queue/bandwidth priority across all active episodes (Ep 1 > Ep 2 > Ep 3)
+        if started_jobs:
+            await self.apply_active_download_priorities()
+
+        # Determine if there are up to 2 follow-up episodes available to offer when only Ep 1 was started
+        next_eps_available: list[dict[str, Any]] = []
+        if safe_offset == 0 and target_count == 1 and started_jobs:
+            for follow_ep in initial_pool[1:3]:
+                fs = int(follow_ep["season"])
+                fe = int(follow_ep["episode"])
+                if not self.db.has_active_or_completed_job(title, fs, fe, media_type="show"):
+                    next_eps_available.append(
+                        {
+                            "season": fs,
+                            "episode": fe,
+                            "label": f"S{fs:02d}E{fe:02d}",
+                            "title": follow_ep.get("title", ""),
+                        }
+                    )
+
         eng_label = "Motor Embutido" if (await self.resolve_download_engine()) == "embedded" else "qBittorrent"
         self.db.log(
             "info",
             "buffer",
-            f"Série '{title}' adicionada ao Buffer Inteligente: {len(started_jobs)}/{len(first_eps)} episódio(s) inicial(is) enviado(s) ao {eng_label}.",
+            f"Série '{title}': {len(started_jobs)}/{len(selected_eps)} episódio(s) enviado(s) ao {eng_label}.",
         )
         return {
             "media_type": "show",
             "title": title,
-            "initial_target": len(first_eps),
+            "initial_target": len(selected_eps),
+            "episode_offset": safe_offset,
+            "episode_count": target_count,
             "started": started_jobs,
             "failed": failed_items,
+            "next_episodes_available": next_eps_available,
+            "can_offer_next_episodes": bool(next_eps_available),
+            "chosen_resolution": chosen_resolution_out,
         }
 
     async def run_smart_buffer_check(self) -> dict[str, Any]:
@@ -1316,12 +1458,36 @@ class CuratorOrchestrator:
             )
         return vpn
 
+    async def apply_active_download_priorities(self) -> list[dict[str, Any]]:
+        """Recompute and apply episode download priorities (Ep 1 > Ep 2 > Ep 3) to active engines."""
+        active = self.db.list_active_jobs()
+        allocations = compute_priority_allocations(active)
+        if not allocations:
+            return []
+
+        embedded_allocs = [a for a in allocations if a["engine"] == "embedded"]
+        qb_allocs = [a for a in allocations if a["engine"] == "qbittorrent"]
+
+        if embedded_allocs and hasattr(self.embedded_engine, "apply_priority_allocations"):
+            try:
+                await self.embedded_engine.apply_priority_allocations(embedded_allocs)
+            except Exception:
+                pass
+        if qb_allocs:
+            try:
+                qb = QBittorrentClient(self.config_store.get().qbittorrent)
+                await qb.apply_priority_allocations(qb_allocs)
+            except Exception:
+                pass
+        return allocations
+
     async def start_download(
         self,
         need: EpisodeNeed,
         candidate: TorrentCandidate,
         disk: DiskInfo,
         allow_without_vpn: bool = False,
+        download_priority: int = 0,
     ) -> DownloadJob:
         cfg = self.config_store.get()
         vpn = self._assert_vpn_ready(allow_without_vpn=allow_without_vpn)
@@ -1409,6 +1575,7 @@ class CuratorOrchestrator:
             selected_video_name=selected_video,
             skipped_files_count=skipped_count,
             status="downloading" if files_filtered else "inspecting",
+            download_priority=max(0, int(download_priority)),
             vpn_bypass_allowed=allow_without_vpn,
         )
         self.db.upsert_job(job)
@@ -1433,7 +1600,10 @@ class CuratorOrchestrator:
         return job
 
     async def download_episode_directly(
-        self, need: EpisodeNeed, allow_without_vpn: bool = False
+        self,
+        need: EpisodeNeed,
+        allow_without_vpn: bool = False,
+        download_priority: int = 0,
     ) -> dict[str, Any]:
         """Analyze an episode (or movie) and immediately start downloading the best magnet (video-only)."""
         self._assert_vpn_ready(allow_without_vpn=allow_without_vpn)
@@ -1453,6 +1623,7 @@ class CuratorOrchestrator:
             candidate=analysis.recommended,
             disk=analysis.disk_selection.selected,
             allow_without_vpn=allow_without_vpn,
+            download_priority=download_priority,
         )
         return {"job": job.model_dump(), "analysis": analysis.model_dump()}
 
@@ -1477,14 +1648,21 @@ class CuratorOrchestrator:
 
         started: list[dict] = []
         failed: list[str] = []
-        for need in target_needs:
+        for idx, need in enumerate(target_needs):
             if self.db.has_active_job_for_episode(need.show_title, need.season, need.episode):
                 continue
             try:
-                res = await self.download_episode_directly(need, allow_without_vpn=allow_without_vpn)
+                res = await self.download_episode_directly(
+                    need,
+                    allow_without_vpn=allow_without_vpn,
+                    download_priority=idx + 1,
+                )
                 started.append(res["job"])
             except Exception as exc:
                 failed.append(f"S{need.season:02d}E{need.episode:02d}: {exc}")
+
+        if started:
+            await self.apply_active_download_priorities()
 
         return {"title": show.title, "started": started, "failed": failed}
 
@@ -1549,6 +1727,7 @@ class CuratorOrchestrator:
         job.error_message = None
         self.db.upsert_job(job)
         self.db.log("info", "download", f"Download pausado pelo usuário: {job.show_title}")
+        await self.apply_active_download_priorities()
         return job
 
     async def resume_job(self, job_id: str, allow_without_vpn: bool = False) -> DownloadJob:
@@ -1593,6 +1772,7 @@ class CuratorOrchestrator:
             job.error_message = None
             self.db.upsert_job(job)
         self.db.log("info", "download", f"Download retomado: {job.show_title}")
+        await self.apply_active_download_priorities()
         return job
 
     async def sync_downloads_once(self, force: bool = False) -> list[DownloadJob]:
@@ -1894,6 +2074,12 @@ class CuratorOrchestrator:
                 updated.append(job)
             except Exception as exc:
                 self.db.log("warning", "monitor", f"Falha ao sincronizar job {job.id}: {exc}")
+
+        # Keep priority ordering & bandwidth shares in sync (auto-promotes Ep 2 when Ep 1 completes or pauses)
+        try:
+            await self.apply_active_download_priorities()
+        except Exception:
+            pass
         return updated
 
     async def cancel_job(self, job_id: str) -> DownloadJob:
@@ -1922,6 +2108,7 @@ class CuratorOrchestrator:
         job.error_message = "Cancelado pelo usuário"
         self.db.upsert_job(job)
         self.db.log("info", "download", f"Download cancelado: {job.show_title}")
+        await self.apply_active_download_priorities()
         return job
 
     async def get_job_alternatives(self, job_id: str) -> dict[str, Any]:

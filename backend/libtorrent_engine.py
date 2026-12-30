@@ -383,8 +383,12 @@ class LibtorrentEmbeddedEngine:
                 )
 
             keep_set = set(keep_idx)
-            # Priority 4 = normal download; Priority 0 = do not download (isolated in .parts, never created on disk!)
-            priorities = [4 if i in keep_set else 0 for i in range(num_files)]
+            # Use per-job file priority (7 = max for Ep 1, 4 = normal for Ep 2, 2 = lower for Ep 3)
+            meta = self._meta.setdefault(ih, {})
+            active_file_prio = int(meta.get("file_priority") or 4)
+            active_file_prio = max(1, min(7, active_file_prio))
+            # Priority 0 = do not download (isolated in .parts, never created on disk!)
+            priorities = [active_file_prio if i in keep_set else 0 for i in range(num_files)]
             handle.prioritize_files(priorities)
 
             # Prioritize the first 2 pieces of the selected video file for fast Plex inspection
@@ -401,7 +405,6 @@ class LibtorrentEmbeddedEngine:
             handle.unset_flags(lt.torrent_flags.paused)
             handle.resume()
 
-            meta = self._meta.setdefault(ih, {})
             meta["filtered"] = True
             meta["selected_video_name"] = kept_names[0]
             meta["selected_file_index"] = keep_idx[0]
@@ -666,6 +669,60 @@ class LibtorrentEmbeddedEngine:
                         handle.resume()
 
         await asyncio.to_thread(_unpause_all)
+
+    async def apply_priority_allocations(self, allocations: list[dict[str, Any]]) -> None:
+        """
+        Enforce strict download priority ordering across concurrent episode torrents:
+        - Rank 1 (e.g. Episode 1): top of queue, unlimited speed (0), max connections, file priority 7
+        - Rank 2 (e.g. Episode 2): 2nd in queue, throttled share while Rank 1 is active, fewer connections
+        - Rank 3 (e.g. Episode 3): 3rd in queue, lowest background share while earlier episodes run
+        """
+        if not allocations:
+            return
+
+        def _apply_sync() -> None:
+            with self._lock:
+                if self._session is None:
+                    return
+                # Apply queue_position_top in reverse order so rank 1 ends up at queue index 0,
+                # rank 2 at index 1, rank 3 at index 2.
+                ordered = sorted(allocations, key=lambda a: int(a.get("queue_rank", 999)))
+                for alloc in reversed(ordered):
+                    gid = str(alloc.get("gid") or "").replace("meta:", "", 1).lower().strip()
+                    handle = self._handles.get(gid)
+                    if handle is not None and handle.is_valid():
+                        try:
+                            handle.queue_position_top()
+                        except Exception:
+                            pass
+
+                for alloc in ordered:
+                    gid = str(alloc.get("gid") or "").replace("meta:", "", 1).lower().strip()
+                    handle = self._handles.get(gid)
+                    if handle is None or not handle.is_valid():
+                        continue
+                    limit_bps = int(alloc.get("download_limit_bps", 0))
+                    max_conns = int(alloc.get("max_connections", 160))
+                    file_prio = max(1, min(7, int(alloc.get("file_priority", 4))))
+                    meta = self._meta.setdefault(gid, {})
+                    meta["file_priority"] = file_prio
+                    try:
+                        # In libtorrent, 0 or -1 means unlimited download rate
+                        handle.set_download_limit(limit_bps if limit_bps > 0 else 0)
+                    except Exception:
+                        pass
+                    try:
+                        handle.set_max_connections(max_conns)
+                    except Exception:
+                        pass
+                    try:
+                        sel_idx = meta.get("selected_file_index")
+                        if sel_idx is not None and handle.status().has_metadata:
+                            handle.file_priority(int(sel_idx), file_prio)
+                    except Exception:
+                        pass
+
+        await asyncio.to_thread(_apply_sync)
 
     async def remove_download_result(self, gid: str) -> None:
         """

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { cn } from '../utils/cn';
 import {
+  ApiError,
   getDownloadOptions,
   getRichDetails,
   getSeasonEpisodes,
@@ -12,7 +13,9 @@ import type {
   CastMember,
   DiscoverItem,
   DownloadCandidate,
+  DownloadOptionsResponse,
   EpisodeDetail,
+  NextEpisodeOffer,
   RichDetailsResponse,
 } from '../types/curator';
 import { DiscoverPosterCard } from './DiscoverPosterCard';
@@ -23,7 +26,7 @@ interface RichDetailDrawerProps {
   item: DiscoverItem | null;
   onClose: () => void;
   onSelectSimilar: (item: DiscoverItem) => void;
-  onDownloadStarted: () => void;
+  onDownloadStarted: (opts?: { openDrawer?: boolean }) => void;
 }
 
 function normalizeCast(entries?: Array<string | CastMember>): CastMember[] {
@@ -87,11 +90,28 @@ export function RichDetailDrawer({
   const [loadingDetails, setLoadingDetails] = useState(false);
 
   const [trailerUrl, setTrailerUrl] = useState<string | null>(null);
+  const [trailerWatchUrl, setTrailerWatchUrl] = useState<string | null>(null);
   const [loadingTrailer, setLoadingTrailer] = useState(false);
 
+  const [optionsData, setOptionsData] = useState<DownloadOptionsResponse | null>(null);
   const [candidates, setCandidates] = useState<DownloadCandidate[] | null>(null);
   const [loadingCandidates, setLoadingCandidates] = useState(false);
-  const [startingTitle, setStartingTitle] = useState<string | null>(null);
+  const [startingId, setStartingId] = useState<string | null>(null);
+
+  // Optional follow-up prompt after Episode 1 starts: ask whether to also queue Ep 2 & Ep 3
+  const [nextEpisodesPrompt, setNextEpisodesPrompt] = useState<{
+    ep1Label: string;
+    nextEpisodes: NextEpisodeOffer[];
+    chosenResolution: number | null;
+    allowWithoutVpn: boolean;
+  } | null>(null);
+  const [queuingNextEpisodes, setQueuingNextEpisodes] = useState(false);
+
+  // VPN confirmation prompt if VPN is disconnected
+  const [vpnPrompt, setVpnPrompt] = useState<{
+    message: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
 
   const [activeSeason, setActiveSeason] = useState<number | null>(null);
   const [episodes, setEpisodes] = useState<EpisodeDetail[]>([]);
@@ -102,7 +122,11 @@ export function RichDetailDrawer({
       setRendered(item);
       setDetails(null);
       setTrailerUrl(null);
+      setTrailerWatchUrl(null);
+      setOptionsData(null);
       setCandidates(null);
+      setNextEpisodesPrompt(null);
+      setVpnPrompt(null);
       setActiveSeason(null);
       setEpisodes([]);
       scrollContainerRef.current?.scrollTo({ top: 0 });
@@ -229,18 +253,23 @@ export function RichDetailDrawer({
   async function handleLoadTrailer() {
     if (trailerUrl) {
       setTrailerUrl(null);
+      setTrailerWatchUrl(null);
       return;
     }
     setLoadingTrailer(true);
     try {
       const res = await getTrailer({ title, year, mediaType });
+      const videoId = res.video_id ?? res.youtube_id;
       const embed =
         res.embed_url ??
-        (res.youtube_id
-          ? `https://www.youtube-nocookie.com/embed/${res.youtube_id}?autoplay=1`
+        (videoId
+          ? `https://www.youtube.com/embed/${videoId}?autoplay=1&rel=0`
           : null);
       if (embed) {
         setTrailerUrl(embed);
+        setTrailerWatchUrl(
+          res.watch_url ?? (videoId ? `https://www.youtube.com/watch?v=${videoId}` : res.search_url ?? null),
+        );
       } else {
         toast.error('Trailer não encontrado no YouTube');
       }
@@ -255,14 +284,16 @@ export function RichDetailDrawer({
     setLoadingCandidates(true);
     try {
       const res = await getDownloadOptions({
-        title,
-        original_title: originalTitle,
+        title: originalTitle || title,
         year,
         media_type: mediaType,
+        imdb_id: details?.imdb_id ?? rendered?.imdb_id ?? null,
       });
-      setCandidates(res.candidates ?? []);
-      if ((res.candidates ?? []).length === 0) {
-        toast.error('Nenhuma opção 4K/1080p encontrada nos indexadores agora');
+      const list = res.options ?? res.candidates ?? [];
+      setOptionsData(res);
+      setCandidates(list);
+      if (list.length === 0) {
+        toast.error(res.error || 'Nenhuma opção compatível encontrada nos indexadores agora');
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Erro ao buscar opções de download');
@@ -271,20 +302,110 @@ export function RichDetailDrawer({
     }
   }
 
-  async function handleStartDownload(candidate: DownloadCandidate) {
-    setStartingTitle(candidate.title);
+  async function handleStartDownload(candidate: DownloadCandidate, allowWithoutVpn = false) {
+    const key = candidate.id || candidate.title;
+    setStartingId(key);
     try {
-      await startHomeDownload({
-        title,
+      const res = await startHomeDownload({
+        title: originalTitle || title,
+        year,
         media_type: mediaType,
-        candidate,
+        imdb_id: details?.imdb_id ?? rendered?.imdb_id ?? null,
+        allow_without_vpn: allowWithoutVpn,
+        chosen_candidate_id: candidate.id || null,
+        chosen_need_key: optionsData?.need_key ?? null,
+        episode_count: 1,
+        episode_offset: 0,
       });
-      toast.success(`Download iniciado: ${title}`);
-      onDownloadStarted();
+      const startedCount = res.started?.length ?? 0;
+      if (startedCount === 0) {
+        toast.error(res.failed?.join(' · ') || 'Não foi possível iniciar o download');
+        return;
+      }
+
+      if (
+        mediaType === 'show' &&
+        res.can_offer_next_episodes &&
+        res.next_episodes_available &&
+        res.next_episodes_available.length > 0
+      ) {
+        const ep1 = res.started[0];
+        const ep1Label =
+          ep1 && ep1.season != null && ep1.episode != null
+            ? `S${String(ep1.season).padStart(2, '0')}E${String(ep1.episode).padStart(2, '0')}`
+            : optionsData?.episode_label || 'S01E01';
+        toast.success(`${title} ${ep1Label} iniciado com prioridade máxima!`);
+        onDownloadStarted({ openDrawer: false });
+        setNextEpisodesPrompt({
+          ep1Label,
+          nextEpisodes: res.next_episodes_available,
+          chosenResolution: res.chosen_resolution ?? candidate.parsed?.resolution ?? null,
+          allowWithoutVpn,
+        });
+      } else {
+        toast.success(`Download iniciado: ${title}`);
+        onDownloadStarted({ openDrawer: true });
+      }
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'VPN_REQUIRED' && !allowWithoutVpn) {
+        setVpnPrompt({
+          message:
+            err.message ||
+            'Nenhuma VPN ativa foi detectada. Deseja fazer este download mesmo assim sem VPN?',
+          onConfirm: async () => {
+            setVpnPrompt(null);
+            await handleStartDownload(candidate, true);
+          },
+        });
+        return;
+      }
       toast.error(err instanceof Error ? err.message : 'Erro ao iniciar download');
     } finally {
-      setStartingTitle(null);
+      setStartingId(null);
+    }
+  }
+
+  async function handleQueueNextEpisodes(allowWithoutVpnOverride?: boolean) {
+    if (!nextEpisodesPrompt) return;
+    const allowNoVpn = allowWithoutVpnOverride ?? nextEpisodesPrompt.allowWithoutVpn;
+    setQueuingNextEpisodes(true);
+    try {
+      const res = await startHomeDownload({
+        title: originalTitle || title,
+        year,
+        media_type: 'show',
+        imdb_id: details?.imdb_id ?? rendered?.imdb_id ?? null,
+        allow_without_vpn: allowNoVpn,
+        episode_offset: 1,
+        episode_count: nextEpisodesPrompt.nextEpisodes.length,
+        preferred_resolution: nextEpisodesPrompt.chosenResolution,
+      });
+      const startedCount = res.started?.length ?? 0;
+      if (startedCount > 0) {
+        toast.success(
+          `+${startedCount} episódio(s) na fila! Prioridade: 1º Ep (Máxima) → 2º Ep → 3º Ep.`,
+        );
+      } else {
+        toast.error(res.failed?.join(' · ') || 'Não foi possível adicionar os próximos episódios');
+      }
+      setNextEpisodesPrompt(null);
+      onDownloadStarted({ openDrawer: true });
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'VPN_REQUIRED' && !allowNoVpn) {
+        setVpnPrompt({
+          message:
+            err.message ||
+            'Nenhuma VPN ativa foi detectada. Deseja baixar os próximos episódios mesmo sem VPN?',
+          onConfirm: async () => {
+            setVpnPrompt(null);
+            await handleQueueNextEpisodes(true);
+          },
+        });
+        return;
+      }
+      toast.error(err instanceof Error ? err.message : 'Erro ao enfileirar episódios');
+    } finally {
+      setQueuingNextEpisodes(false);
     }
   }
 
@@ -443,7 +564,11 @@ export function RichDetailDrawer({
                     className="pressable focus-ring inline-flex items-center gap-2 rounded-full bg-[#7454FF] px-6 py-3 text-xs font-bold text-white shadow-[0_10px_28px_-8px_rgba(116,84,255,0.75)] hover:bg-[#8A6EFF] disabled:opacity-50"
                   >
                     <DownloadIcon className="h-4 w-4" />
-                    {loadingCandidates ? 'Buscando 4K HDR...' : 'Buscar Opções 4K HDR'}
+                    {loadingCandidates
+                      ? 'Buscando opções...'
+                      : mediaType === 'show'
+                        ? 'Download (Episódio 1)'
+                        : 'Buscar Opções de Download'}
                   </button>
 
                   {owned && (
@@ -463,14 +588,45 @@ export function RichDetailDrawer({
       <div className="mx-auto max-w-[1280px] space-y-12 px-5 pb-20 pt-4 sm:px-8 lg:px-12">
         {/* Inline YouTube Trailer */}
         {trailerUrl && (
-          <section className="overflow-hidden rounded-2xl border border-white/10 bg-black shadow-2xl">
-            <div className="aspect-video w-full">
+          <section className="overflow-hidden rounded-2xl border border-white/10 bg-[#0D0E15] shadow-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-3">
+              <div className="inline-flex items-center gap-2 text-xs font-semibold text-white">
+                <PlayIcon className="h-3.5 w-3.5 text-[#C4B5FD]" />
+                <span>Trailer Oficial</span>
+              </div>
+              <div className="flex items-center gap-2">
+                {trailerWatchUrl && (
+                  <a
+                    href={trailerWatchUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="pressable focus-ring inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-[#E2E4F0] hover:border-white/30 hover:text-white"
+                  >
+                    Abrir no YouTube
+                    <ArrowUpRightIcon className="h-3.5 w-3.5" />
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTrailerUrl(null);
+                    setTrailerWatchUrl(null);
+                  }}
+                  className="pressable focus-ring inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-[#E2E4F0] hover:border-white/30 hover:text-white"
+                >
+                  <CloseIcon className="h-3.5 w-3.5" />
+                  Fechar Trailer
+                </button>
+              </div>
+            </div>
+            <div className="aspect-video w-full bg-black">
               <iframe
                 src={trailerUrl}
                 title={`Trailer de ${title}`}
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                referrerPolicy="strict-origin-when-cross-origin"
                 allowFullScreen
-                className="h-full w-full"
+                className="h-full w-full border-0"
               />
             </div>
           </section>
@@ -479,52 +635,78 @@ export function RichDetailDrawer({
         {/* Download Candidates Panel */}
         {candidates && (
           <section className="space-y-3 rounded-2xl border border-[#7454FF]/35 bg-[#12121D] p-5 sm:p-6">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="font-display text-base font-bold text-white">
-                Opções 4K HDR &amp; 1080p Ranqueadas ({candidates.length})
-              </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-bold text-white">
+                  {mediaType === 'show'
+                    ? `Opções para ${optionsData?.episode_label || 'S01E01'} (${candidates.length})`
+                    : `Opções Ranqueadas (${candidates.length})`}
+                </h2>
+                {mediaType === 'show' && (
+                  <p className="mt-0.5 text-xs text-[#A4A6BC]">
+                    Baixa primeiro apenas o Episódio 1 — depois você escolhe se quer já deixar baixando os outros 2 em ordem de prioridade.
+                  </p>
+                )}
+              </div>
               <span className="font-mono-tech text-[11px] text-[#A4A6BC]">
-                Compatibilidade TV Samsung verificada
+                {optionsData?.disk
+                  ? `Disco ${optionsData.disk.drive_root} · ${optionsData.disk.free_gb.toFixed(0)} GB livres`
+                  : 'Compatibilidade verificada'}
               </span>
             </div>
             {candidates.length === 0 ? (
               <p className="text-xs text-[#A4A6BC]">Nenhuma versão encontrada no momento.</p>
             ) : (
               <ul className="space-y-2">
-                {candidates.slice(0, 8).map((cand, idx) => (
-                  <li
-                    key={cand.title + idx}
-                    className="flex flex-col gap-2.5 rounded-xl border border-white/[0.07] bg-[#09090F] p-3.5 sm:flex-row sm:items-center sm:justify-between"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate font-mono-tech text-xs text-[#F4F4F8]">{cand.title}</p>
-                      <div className="mt-1 flex flex-wrap items-center gap-2.5 font-mono-tech text-[11px] text-[#A4A6BC]">
-                        {cand.resolution && <span>{cand.resolution}p</span>}
-                        {cand.hdr_type && (
-                          <span
-                            className={cn(
-                              cand.hdr_type === 'DoVi Only'
-                                ? 'text-rose-400'
-                                : 'text-emerald-300',
-                            )}
-                          >
-                            {cand.hdr_type}
-                          </span>
-                        )}
-                        {cand.size_gb != null && <span>{cand.size_gb.toFixed(1)} GB</span>}
-                        {cand.seeders != null && <span>{cand.seeders} seeds</span>}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={startingTitle === cand.title}
-                      onClick={() => void handleStartDownload(cand)}
-                      className="pressable focus-ring shrink-0 rounded-full bg-[#7454FF] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#8A6EFF] disabled:opacity-50"
+                {candidates.slice(0, 8).map((cand, idx) => {
+                  const resVal = cand.parsed?.resolution ?? cand.resolution;
+                  const hdrVal = cand.parsed?.hdr_type ?? cand.hdr_type;
+                  const rowKey = cand.id || cand.title;
+                  return (
+                    <li
+                      key={rowKey + idx}
+                      className="flex flex-col gap-2.5 rounded-xl border border-white/[0.07] bg-[#09090F] p-3.5 sm:flex-row sm:items-center sm:justify-between"
                     >
-                      {startingTitle === cand.title ? 'Enviando...' : 'Baixar'}
-                    </button>
-                  </li>
-                ))}
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-mono-tech text-xs text-[#F4F4F8]">
+                          {cand.title}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-2.5 font-mono-tech text-[11px] text-[#A4A6BC]">
+                          {cand.score != null && (
+                            <span className="font-semibold text-[#C4B5FD]">
+                              Score {Math.round(cand.score)}
+                            </span>
+                          )}
+                          {resVal != null && resVal > 0 && <span>{resVal}p</span>}
+                          {hdrVal && (
+                            <span
+                              className={cn(
+                                hdrVal === 'DoVi Only' ? 'text-rose-400' : 'text-emerald-300',
+                              )}
+                            >
+                              {hdrVal}
+                            </span>
+                          )}
+                          {cand.size_gb != null && <span>{cand.size_gb.toFixed(2)} GB</span>}
+                          {cand.seeders != null && <span>{cand.seeders} seeds</span>}
+                          {cand.indexer && <span>{cand.indexer}</span>}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={startingId === rowKey}
+                        onClick={() => void handleStartDownload(cand)}
+                        className="pressable focus-ring shrink-0 rounded-full bg-[#7454FF] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#8A6EFF] disabled:opacity-50"
+                      >
+                        {startingId === rowKey
+                          ? 'Iniciando...'
+                          : mediaType === 'show'
+                            ? 'Baixar Ep 1'
+                            : 'Baixar'}
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </section>
@@ -808,6 +990,94 @@ export function RichDetailDrawer({
           </p>
         )}
       </div>
+
+      {/* Optional Follow-Up Prompt: Ask whether to also download Episodes 2 & 3 */}
+      {nextEpisodesPrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Baixar próximos episódios"
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4"
+        >
+          <div className="fixed inset-0 bg-black/75 backdrop-blur-sm" />
+          <div className="relative z-10 w-full max-w-md rounded-2xl border border-[#7454FF]/45 bg-[#12121D] p-6 shadow-2xl">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E5A93B]/45 bg-[#E5A93B]/15 px-3 py-1 font-mono-tech text-[10.5px] font-semibold text-[#F5C518]">
+              {nextEpisodesPrompt.ep1Label} iniciado · 1ª Prioridade (Máxima)
+            </span>
+            <h3 className="mt-3 font-display text-xl font-bold text-white">
+              Quer já deixar baixando os outros {nextEpisodesPrompt.nextEpisodes.length} episódios?
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-[#C7C9DA]">
+              O primeiro episódio já está baixando. Você também pode deixar{' '}
+              <strong className="text-white">
+                {nextEpisodesPrompt.nextEpisodes.map((ep) => ep.label).join(' e ')}
+              </strong>{' '}
+              na fila agora.
+            </p>
+            <div className="mt-3 rounded-xl border border-white/[0.08] bg-[#09090F] px-3.5 py-2.5 font-mono-tech text-[11px] text-[#A4A6BC]">
+              Ordem de prioridade automática:
+              <span className="mt-1 block text-[#E2E4F0]">
+                1º Episódio (Máxima) → 2º Episódio → 3º Episódio
+              </span>
+            </div>
+            <div className="mt-5 flex flex-col-reverse gap-2.5 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                disabled={queuingNextEpisodes}
+                onClick={() => {
+                  setNextEpisodesPrompt(null);
+                  onDownloadStarted({ openDrawer: true });
+                }}
+                className="pressable focus-ring rounded-full border border-white/15 bg-white/[0.05] px-4 py-2 text-xs font-medium text-[#D8DAE8] hover:border-white/30 hover:text-white disabled:opacity-50"
+              >
+                Não, só o Episódio 1
+              </button>
+              <button
+                type="button"
+                disabled={queuingNextEpisodes}
+                onClick={() => void handleQueueNextEpisodes()}
+                className="pressable focus-ring rounded-full bg-[#7454FF] px-5 py-2 text-xs font-bold text-white shadow-[0_8px_24px_-8px_rgba(116,84,255,0.85)] hover:bg-[#8A6EFF] disabled:opacity-50"
+              >
+                {queuingNextEpisodes
+                  ? 'Enfileirando...'
+                  : `Sim, baixar ${nextEpisodesPrompt.nextEpisodes.map((ep) => ep.label).join(' e ')}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* VPN Confirmation Dialog */}
+      {vpnPrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirmação de VPN"
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4"
+        >
+          <div className="fixed inset-0 bg-black/75 backdrop-blur-sm" />
+          <div className="relative z-10 w-full max-w-md rounded-2xl border border-rose-400/35 bg-[#12121D] p-6 shadow-2xl">
+            <h3 className="font-display text-lg font-bold text-white">VPN não detectada</h3>
+            <p className="mt-2 text-xs leading-relaxed text-[#D8DAE8]">{vpnPrompt.message}</p>
+            <div className="mt-5 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setVpnPrompt(null)}
+                className="pressable focus-ring rounded-full border border-white/15 bg-white/[0.05] px-4 py-2 text-xs font-medium text-[#D8DAE8]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void vpnPrompt.onConfirm()}
+                className="pressable focus-ring rounded-full bg-[#7454FF] px-4 py-2 text-xs font-bold text-white hover:bg-[#8A6EFF]"
+              >
+                Baixar mesmo sem VPN
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

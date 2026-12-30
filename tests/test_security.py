@@ -23,7 +23,11 @@ def test_api_blocks_dns_rebinding_and_csrf():
     with TestClient(app) as client:
         r_root = client.get("/")
         assert r_root.status_code == 200
-        assert "script-src 'self'" in r_root.headers.get("Content-Security-Policy", "")
+        csp = r_root.headers.get("Content-Security-Policy", "")
+        assert "script-src 'self'" in csp
+        assert "https://www.youtube.com" in csp
+        # YouTube embeds fail with Error 153 if Referrer-Policy is 'no-referrer'
+        assert r_root.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
         token = r_root.cookies.get("pc_csrf")
         assert token
 

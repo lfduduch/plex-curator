@@ -2,16 +2,30 @@ import type { HealthResponse, MoviesResponse, SyncResponse } from '../types/medi
 import type {
   AppConfigResponse,
   AppStatusResponse,
-  DownloadCandidate,
   DownloadJob,
+  DownloadOptionsResponse,
   EpisodeDetail,
   ExploreResponse,
   HomeFeedResponse,
   InboxResponse,
   LibraryStorageResponse,
+  QualityPreset,
   RichDetailsResponse,
   SearchResponse,
+  StartHomeDownloadResponse,
 } from '../types/curator';
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
 
 function getCsrfToken(): string {
   if (typeof document === 'undefined') return '';
@@ -38,13 +52,17 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
     const det = data.detail;
+    const code =
+      typeof det === 'object' && det && 'code' in det
+        ? String((det as { code: unknown }).code)
+        : undefined;
     const msg =
       typeof det === 'string'
         ? det
         : typeof det === 'object' && det && 'message' in det
           ? String((det as { message: unknown }).message)
           : `API ${response.status}: ${response.statusText}`;
-    throw new Error(msg);
+    throw new ApiError(msg, response.status, code);
   }
   return data as T;
 }
@@ -134,7 +152,13 @@ export function getTrailer(params: {
   title: string;
   year?: number | null;
   mediaType?: string;
-}): Promise<{ youtube_id?: string | null; embed_url?: string | null }> {
+}): Promise<{
+  video_id?: string | null;
+  youtube_id?: string | null;
+  embed_url?: string | null;
+  watch_url?: string | null;
+  search_url?: string | null;
+}> {
   const q = new URLSearchParams({
     title: params.title,
     media_type: params.mediaType === 'show' ? 'show' : 'movie',
@@ -155,16 +179,22 @@ export function scanPlexShows(): Promise<Record<string, unknown>> {
   return fetchJson('/api/shows/scan', { method: 'POST' });
 }
 
-export function getDownloads(): Promise<{ jobs: DownloadJob[] }> {
-  return fetchJson('/api/downloads');
+export function getDownloads(live = true): Promise<{ jobs: DownloadJob[] }> {
+  return fetchJson(live ? '/api/downloads?live=true' : '/api/downloads');
 }
 
 export function pauseDownload(jobId: number | string): Promise<Record<string, unknown>> {
   return fetchJson(`/api/downloads/${jobId}/pause`, { method: 'POST' });
 }
 
-export function resumeDownload(jobId: number | string): Promise<Record<string, unknown>> {
-  return fetchJson(`/api/downloads/${jobId}/resume`, { method: 'POST' });
+export function resumeDownload(
+  jobId: number | string,
+  allowWithoutVpn = false,
+): Promise<Record<string, unknown>> {
+  return fetchJson(`/api/downloads/${jobId}/resume`, {
+    method: 'POST',
+    body: JSON.stringify({ allow_without_vpn: allowWithoutVpn }),
+  });
 }
 
 export function cancelDownload(jobId: number | string): Promise<Record<string, unknown>> {
@@ -173,13 +203,11 @@ export function cancelDownload(jobId: number | string): Promise<Record<string, u
 
 export function getDownloadOptions(payload: {
   title: string;
-  original_title?: string | null;
   year?: number | null;
   media_type: 'movie' | 'show';
-  season?: number;
-  episode?: number;
-}): Promise<{ candidates: DownloadCandidate[] }> {
-  return fetchJson('/api/home/download-options', {
+  imdb_id?: string | null;
+}): Promise<DownloadOptionsResponse> {
+  return fetchJson<DownloadOptionsResponse>('/api/home/download-options', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -187,13 +215,18 @@ export function getDownloadOptions(payload: {
 
 export function startHomeDownload(payload: {
   title: string;
+  year?: number | null;
   media_type: 'movie' | 'show';
-  candidate: DownloadCandidate;
-  season?: number;
-  episode?: number;
-  allow_no_vpn?: boolean;
-}): Promise<Record<string, unknown>> {
-  return fetchJson('/api/home/start-download', {
+  imdb_id?: string | null;
+  allow_without_vpn?: boolean;
+  chosen_candidate_id?: string | null;
+  chosen_need_key?: string | null;
+  remember_auto_pick?: boolean;
+  episode_count?: number;
+  episode_offset?: number;
+  preferred_resolution?: number | null;
+}): Promise<StartHomeDownloadResponse> {
+  return fetchJson<StartHomeDownloadResponse>('/api/home/start-download', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -211,11 +244,44 @@ export function getConfig(): Promise<AppConfigResponse> {
   return fetchJson<AppConfigResponse>('/api/config');
 }
 
-export function applyQualityPreset(preset: string): Promise<Record<string, unknown>> {
-  return fetchJson('/api/config/preset', {
+export function applyQualityPreset(preset: QualityPreset | string): Promise<AppConfigResponse> {
+  return fetchJson<AppConfigResponse>('/api/config/preset', {
     method: 'POST',
-    body: JSON.stringify({ preset }),
+    body: JSON.stringify({ quality_preset: preset }),
   });
+}
+
+export function completeOnboarding(payload: {
+  tv_brand: 'samsung' | 'other';
+  quality_preset: QualityPreset;
+  download_engine: 'auto' | 'embedded' | 'qbittorrent';
+  enable_cleanup: boolean;
+  enable_windows_startup: boolean;
+}): Promise<{ ok: boolean; config: AppConfigResponse }> {
+  return fetchJson('/api/onboarding/complete', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function startPlexOAuth(): Promise<{ pin_id: number; auth_url: string }> {
+  return fetchJson('/api/plex/oauth/start', { method: 'POST' });
+}
+
+export function pollPlexOAuth(pinId: number): Promise<{
+  authorized: boolean;
+  reachable?: boolean;
+  server_name?: string;
+  server_url?: string;
+}> {
+  return fetchJson(`/api/plex/oauth/poll/${pinId}`);
+}
+
+export function autodetectConfig(): Promise<{
+  config: AppConfigResponse;
+  report?: { plex?: { message?: string } };
+}> {
+  return fetchJson('/api/config/autodetect', { method: 'POST' });
 }
 
 export function rediscoverPlex(): Promise<Record<string, unknown>> {
