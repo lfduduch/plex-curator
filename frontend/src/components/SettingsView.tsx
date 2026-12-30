@@ -183,7 +183,7 @@ export function SettingsView({ status, onRefreshStatus, onOpenOnboarding }: Sett
               Discos permitidos: {status?.disks_allowed ?? 0}
             </span>
             <span className="rounded bg-white/[0.04] px-2 py-1">
-              Versão: v{status?.version ?? '1.2.2'}
+              Versão: v{status?.version ?? '1.2.3'}
             </span>
           </div>
         </div>

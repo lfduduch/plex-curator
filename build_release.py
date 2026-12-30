@@ -48,6 +48,23 @@ def ensure_bundled_aria2() -> Path:
     return target
 
 
+def ensure_frontend_dist() -> Path:
+    dist_index = ROOT / "frontend" / "dist" / "index.html"
+    if dist_index.exists():
+        return dist_index.parent
+    npm = shutil.which("npm.cmd") or shutil.which("npm")
+    if not npm:
+        raise RuntimeError(
+            "frontend/dist não encontrado e `npm` não está instalado. "
+            "Execute `cd frontend && npm ci && npm run build` antes de empacotar."
+        )
+    print("[1/5] Compilando frontend React/Vite (frontend/dist)...")
+    subprocess.run([npm, "run", "build"], cwd=str(ROOT / "frontend"), check=True)
+    if not dist_index.exists():
+        raise RuntimeError("Build do frontend concluído, mas frontend/dist/index.html não foi gerado.")
+    return dist_index.parent
+
+
 def build() -> None:
     if sys.platform == "darwin":
         from build_macos import build as build_macos_release
@@ -56,9 +73,10 @@ def build() -> None:
         return
 
     print(f"=== Plex Curator v{APP_VERSION} — Release Builder ===")
+    frontend_dist = ensure_frontend_dist()
     aria2_exe = ensure_bundled_aria2()
     ico_path = ensure_icon()
-    print(f"[2/5] Ícone gerado em {ico_path} | Motor embutido em {aria2_exe}")
+    print(f"[2/5] Ícone gerado em {ico_path} | Frontend: {frontend_dist} | Motor embutido: {aria2_exe}")
 
     # Build inside %LOCALAPPDATA%\PlexCurator\build_work so Google Drive doesn't lock PyInstaller temp files
     work_root = get_app_data_dir() / "build_work"
@@ -74,6 +92,15 @@ def build() -> None:
     if not pyinstaller_exe.exists():
         pyinstaller_exe = Path(shutil.which("pyinstaller") or "pyinstaller")
 
+    add_data_args = [
+        "--add-data", f"{frontend_dist};frontend/dist",
+        "--add-data", f"{ROOT / 'bin'};bin",
+        "--add-data", f"{ROOT / 'sources.json'};.",
+    ]
+    legacy_dir = ROOT / "frontend-legacy"
+    if legacy_dir.exists():
+        add_data_args.extend(["--add-data", f"{legacy_dir};frontend-legacy"])
+
     cmd = [
         str(pyinstaller_exe),
         "--noconfirm",
@@ -85,9 +112,7 @@ def build() -> None:
         "--distpath", str(dist_work),
         "--workpath", str(build_work),
         "--specpath", str(spec_work),
-        "--add-data", f"{ROOT / 'frontend'};frontend",
-        "--add-data", f"{ROOT / 'bin'};bin",
-        "--add-data", f"{ROOT / 'sources.json'};.",
+        *add_data_args,
         "--collect-all", "libtorrent",
         "--hidden-import", "libtorrent",
         "--hidden-import", "uvicorn.logging",
