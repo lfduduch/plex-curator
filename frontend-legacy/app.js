@@ -1131,6 +1131,10 @@ async function executeDirectDownload(btn, item, opts = {}) {
     btn.disabled = true;
     btn.textContent = "⏳ Iniciando...";
   }
+  // Open Downloads drawer immediately on click for instant visual feedback
+  closeDownloadPicker();
+  state.pendingDownloadTitle = item.title;
+  openDownloadsDrawer();
   try {
     const res = await api("/api/home/start-download", {
       method: "POST",
@@ -1165,8 +1169,9 @@ async function executeDirectDownload(btn, item, opts = {}) {
           : `📺 ${item.title} — Episódio 1 iniciado com prioridade máxima!`
       );
       if (btn) btn.textContent = "✓ Baixando";
-      closeDownloadPicker();
+      state.pendingDownloadTitle = null;
       await loadDownloads(true);
+      renderDownloadsDrawer();
 
       if (
         !isFollowUp &&
@@ -1193,6 +1198,8 @@ async function executeDirectDownload(btn, item, opts = {}) {
 
       openDownloadsDrawer();
     } else {
+      state.pendingDownloadTitle = null;
+      renderDownloadsDrawer();
       toast(`Nenhum download iniciado: ${failed.join(" · ") || "sem torrent compatível"}`, "err");
       if (btn) {
         btn.disabled = false;
@@ -1200,6 +1207,8 @@ async function executeDirectDownload(btn, item, opts = {}) {
       }
     }
   } catch (e) {
+    state.pendingDownloadTitle = null;
+    renderDownloadsDrawer();
     if (e.code === "VPN_REQUIRED" && !allowWithoutVpn) {
       const ok = await askDownloadWithoutVpn(
         `Nenhuma VPN ativa foi detectada. Deseja baixar "${item.title}" mesmo assim sem VPN?`
@@ -1868,7 +1877,18 @@ function closeDownloadsDrawer() {
 
 function renderDownloadsDrawer() {
   const listEl = document.getElementById("downloads-list");
-  if (!state.jobs.length) {
+  const pendingHtml = state.pendingDownloadTitle
+    ? `<div class="card" style="padding:14px 16px; border-color:rgba(116,84,255,0.6); background:rgba(116,84,255,0.12);">
+         <div class="row gap-sm">
+           <span class="pulse-dot"></span>
+           <div style="min-width:0; flex:1;">
+             <strong style="font-size:13.5px;">Iniciando download: ${esc(state.pendingDownloadTitle)}</strong>
+             <div class="muted" style="font-size:11.5px; margin-top:2px;">Enviando magnet ao motor e filtrando o arquivo de vídeo...</div>
+           </div>
+         </div>
+       </div>`
+    : "";
+  if (!state.jobs.length && !pendingHtml) {
     listEl.innerHTML = `<div class="empty-state">Nenhum download ainda. Escolha um filme ou série no Home ou em Explorar!</div>`;
     return;
   }
@@ -1885,8 +1905,10 @@ function renderDownloadsDrawer() {
     return `<span class="pill pill-muted">${esc(st)}</span>`;
   };
 
-  listEl.innerHTML = state.jobs
-    .map((j) => {
+  listEl.innerHTML =
+    pendingHtml +
+    state.jobs
+      .map((j) => {
       const epCode =
         j.media_type === "movie"
           ? `${j.show_year ? `(${j.show_year}) · ` : ""}Filme`

@@ -3,7 +3,11 @@ import { cn } from './utils/cn';
 import { getHomeFeed, getStatus, rediscoverPlex } from './api/client';
 import type { AppStatusResponse, DiscoverItem, HomeFeedResponse } from './types/curator';
 import { CinephileCuradoriaView } from './components/CinephileCuradoriaView';
-import { DownloadsDrawer } from './components/DownloadsDrawer';
+import {
+  DownloadsDrawer,
+  type NextEpisodesPromptState,
+  type PendingDownloadNotice,
+} from './components/DownloadsDrawer';
 import { ExploreView, type ExploreCollection } from './components/ExploreView';
 import { HomeView } from './components/HomeView';
 import {
@@ -39,6 +43,9 @@ export function App() {
 
   const [selectedItem, setSelectedItem] = useState<DiscoverItem | null>(null);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [pendingDownload, setPendingDownload] = useState<PendingDownloadNotice | null>(null);
+  const [nextEpisodesPrompt, setNextEpisodesPrompt] = useState<NextEpisodesPromptState | null>(null);
+  const [downloadsRefreshSignal, setDownloadsRefreshSignal] = useState(0);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
 
@@ -319,11 +326,19 @@ export function App() {
         item={selectedItem}
         onClose={() => setSelectedItem(null)}
         onSelectSimilar={(next) => setSelectedItem(next)}
-        onDownloadStarted={(opts) => {
-          void loadStatus();
-          if (opts?.openDrawer !== false) {
+        onDownloadStarting={(notice) => {
+          setPendingDownload(notice);
+          setNextEpisodesPrompt(null);
+          setDownloadsOpen(true);
+        }}
+        onDownloadFinished={({ startedCount, nextEpisodesPrompt: offer }) => {
+          setPendingDownload(null);
+          if (startedCount > 0) {
+            void loadStatus();
+            setDownloadsRefreshSignal((n) => n + 1);
             setDownloadsOpen(true);
           }
+          setNextEpisodesPrompt(offer ?? null);
         }}
       />
 
@@ -340,7 +355,18 @@ export function App() {
       />
 
       {/* Live Downloads Drawer */}
-      <DownloadsDrawer open={downloadsOpen} onClose={() => setDownloadsOpen(false)} />
+      <DownloadsDrawer
+        open={downloadsOpen}
+        onClose={() => setDownloadsOpen(false)}
+        pendingDownload={pendingDownload}
+        nextEpisodesPrompt={nextEpisodesPrompt}
+        refreshSignal={downloadsRefreshSignal}
+        onDismissNextEpisodes={() => setNextEpisodesPrompt(null)}
+        onNextEpisodesQueued={() => {
+          void loadStatus();
+          setDownloadsRefreshSignal((n) => n + 1);
+        }}
+      />
 
       {/* Instant Spotlight Search (Ctrl+K) */}
       <SpotlightSearch

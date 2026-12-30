@@ -812,14 +812,34 @@ class CuratorOrchestrator:
 
         # Avoid re-analyzing Ep 1 if we already have the exact cached analysis from the picker
         async def _analyze_or_reuse(idx_ep: int, need: EpisodeNeed) -> AnalysisResult:
-            if (
-                idx_ep == 0
-                and safe_offset == 0
-                and chosen_analysis is not None
-                and chosen_analysis.need.season == need.season
-                and chosen_analysis.need.episode == need.episode
-            ):
-                return chosen_analysis
+            if idx_ep == 0 and safe_offset == 0 and chosen_analysis is not None:
+                if (
+                    chosen_ep1_cand is not None
+                    or (
+                        chosen_analysis.need.season == need.season
+                        and chosen_analysis.need.episode == need.episode
+                    )
+                ):
+                    # Ensure disk selection is populated if disks were refreshed since picker opened
+                    if (
+                        (not chosen_analysis.disk_selection or not chosen_analysis.disk_selection.selected)
+                        and self.disks
+                    ):
+                        req_gb = (
+                            chosen_ep1_cand.size_gb
+                            if chosen_ep1_cand and chosen_ep1_cand.size_gb > 0
+                            else 6.0
+                        )
+                        chosen_analysis.disk_selection = self.disk_manager.select_best_disk(
+                            disks=self.disks,
+                            library_section_id=need.library_section_id,
+                            show_title=need.show_title,
+                            show_year=need.show_year,
+                            season=need.season,
+                            required_gb=req_gb,
+                            cfg=cfg.disks,
+                        )
+                    return chosen_analysis
             return await self.analyze_need(need)
 
         analyses = (
@@ -861,10 +881,16 @@ class CuratorOrchestrator:
                         f"S{need.season:02d}E{need.episode:02d}: {str(exc) or type(exc).__name__}"
                     )
             else:
-                failed_items.append(
-                    f"S{need.season:02d}E{need.episode:02d}: "
-                    + (analysis.error or "nenhum torrent compatível encontrado")
+                reason = (
+                    analysis.error
+                    or (
+                        analysis.disk_selection.reason
+                        if analysis.disk_selection and not analysis.disk_selection.selected
+                        else None
+                    )
+                    or "nenhum torrent compatível encontrado"
                 )
+                failed_items.append(f"S{need.season:02d}E{need.episode:02d}: {reason}")
 
         # Enforce queue/bandwidth priority across all active episodes (Ep 1 > Ep 2 > Ep 3)
         if started_jobs:

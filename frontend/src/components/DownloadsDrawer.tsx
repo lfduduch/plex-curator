@@ -5,14 +5,38 @@ import {
   getDownloads,
   pauseDownload,
   resumeDownload,
+  startHomeDownload,
 } from '../api/client';
-import type { DownloadJob } from '../types/curator';
+import type { DownloadJob, NextEpisodeOffer } from '../types/curator';
 import { CloseIcon, PauseIcon, PlayIcon } from './Icons';
 import { toast } from './Toast';
+
+export interface PendingDownloadNotice {
+  title: string;
+  label?: string;
+  mediaType: 'movie' | 'show';
+  statusText?: string;
+}
+
+export interface NextEpisodesPromptState {
+  title: string;
+  originalTitle?: string | null;
+  year?: number | null;
+  imdbId?: string | null;
+  ep1Label: string;
+  nextEpisodes: NextEpisodeOffer[];
+  chosenResolution: number | null;
+  allowWithoutVpn: boolean;
+}
 
 interface DownloadsDrawerProps {
   open: boolean;
   onClose: () => void;
+  pendingDownload?: PendingDownloadNotice | null;
+  nextEpisodesPrompt?: NextEpisodesPromptState | null;
+  refreshSignal?: number;
+  onDismissNextEpisodes?: () => void;
+  onNextEpisodesQueued?: () => void;
 }
 
 function formatEpisodeLabel(job: DownloadJob): string {
@@ -46,9 +70,18 @@ function priorityBadgeInfo(priority?: number): { label: string; tone: string } |
   };
 }
 
-export function DownloadsDrawer({ open, onClose }: DownloadsDrawerProps) {
+export function DownloadsDrawer({
+  open,
+  onClose,
+  pendingDownload,
+  nextEpisodesPrompt,
+  refreshSignal = 0,
+  onDismissNextEpisodes,
+  onNextEpisodesQueued,
+}: DownloadsDrawerProps) {
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [loading, setLoading] = useState(false);
+  const [queuingNext, setQueuingNext] = useState(false);
 
   async function refresh() {
     try {
@@ -74,7 +107,56 @@ export function DownloadsDrawer({ open, onClose }: DownloadsDrawerProps) {
     };
   }, [open, onClose]);
 
+  useEffect(() => {
+    if (!open || refreshSignal === 0) return;
+    void refresh();
+  }, [open, refreshSignal]);
+
   if (!open) return null;
+
+  async function handleQueueNextEpisodes(allowWithoutVpnOverride?: boolean) {
+    if (!nextEpisodesPrompt) return;
+    const allowNoVpn = allowWithoutVpnOverride ?? nextEpisodesPrompt.allowWithoutVpn;
+    setQueuingNext(true);
+    try {
+      const res = await startHomeDownload({
+        title: nextEpisodesPrompt.originalTitle || nextEpisodesPrompt.title,
+        year: nextEpisodesPrompt.year,
+        media_type: 'show',
+        imdb_id: nextEpisodesPrompt.imdbId ?? null,
+        allow_without_vpn: allowNoVpn,
+        episode_offset: 1,
+        episode_count: nextEpisodesPrompt.nextEpisodes.length,
+        preferred_resolution: nextEpisodesPrompt.chosenResolution,
+      });
+      const startedCount = res.started?.length ?? 0;
+      if (startedCount > 0) {
+        toast.success(
+          `+${startedCount} episódio(s) na fila! Prioridade: 1º Ep (Máxima) → 2º Ep → 3º Ep.`,
+        );
+      } else {
+        toast.error(res.failed?.join(' · ') || 'Não foi possível adicionar os próximos episódios');
+      }
+      onDismissNextEpisodes?.();
+      onNextEpisodesQueued?.();
+      await refresh();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'VPN_REQUIRED' && !allowNoVpn) {
+        if (
+          window.confirm(
+            'Nenhuma VPN ativa detectada. Deseja baixar os próximos episódios mesmo sem VPN?',
+          )
+        ) {
+          await handleQueueNextEpisodes(true);
+          return;
+        }
+        return;
+      }
+      toast.error(err instanceof Error ? err.message : 'Erro ao enfileirar próximos episódios');
+    } finally {
+      setQueuingNext(false);
+    }
+  }
 
   async function handleAction(
     id: number | string,
@@ -112,7 +194,7 @@ export function DownloadsDrawer({ open, onClose }: DownloadsDrawerProps) {
       role="dialog"
       aria-modal="true"
       aria-label="Downloads e Atividade"
-      className="fixed inset-0 z-50 flex justify-end"
+      className="fixed inset-0 z-[65] flex justify-end"
     >
       <div
         data-open="true"
@@ -140,10 +222,77 @@ export function DownloadsDrawer({ open, onClose }: DownloadsDrawerProps) {
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5">
-          {loading && jobs.length === 0 ? (
+        <div className="flex-1 space-y-3 overflow-y-auto p-5">
+          {/* Instant visual feedback card right when the user clicks Download */}
+          {pendingDownload && (
+            <div className="rounded-xl border border-[#7454FF]/55 bg-[#7454FF]/12 p-4">
+              <div className="flex items-center gap-2.5">
+                <span className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-[#A78BFA]" />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-semibold text-white">
+                    Iniciando {pendingDownload.title}{' '}
+                    {pendingDownload.label && (
+                      <span className="font-mono-tech text-xs text-[#C4B5FD]">
+                        {pendingDownload.label}
+                      </span>
+                    )}
+                  </p>
+                  <p className="mt-0.5 font-mono-tech text-[11px] text-[#C7C9DA]">
+                    {pendingDownload.statusText ||
+                      'Enviando magnet ao motor e filtrando apenas o arquivo de vídeo...'}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Optional +2 Episodes Prompt pinned right inside the Downloads drawer */}
+          {nextEpisodesPrompt && (
+            <div className="rounded-xl border border-[#E5A93B]/45 bg-[#161426] p-4 shadow-lg">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E5A93B]/45 bg-[#E5A93B]/15 px-2.5 py-0.5 font-mono-tech text-[10px] font-semibold text-[#F5C518]">
+                {nextEpisodesPrompt.ep1Label} em download · 1ª Prioridade (Máxima)
+              </span>
+              <h3 className="mt-2.5 font-display text-sm font-bold text-white">
+                Quer já deixar baixando os outros {nextEpisodesPrompt.nextEpisodes.length}{' '}
+                episódios?
+              </h3>
+              <p className="mt-1 text-xs leading-relaxed text-[#C7C9DA]">
+                Adicione{' '}
+                <strong className="text-white">
+                  {nextEpisodesPrompt.nextEpisodes.map((ep) => ep.label).join(' e ')}
+                </strong>{' '}
+                na fila agora. Prioridade automática:{' '}
+                <span className="font-mono-tech text-[#E2E4F0]">
+                  1º Ep (Máxima) → 2º Ep → 3º Ep
+                </span>
+                .
+              </p>
+              <div className="mt-3.5 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={queuingNext}
+                  onClick={() => void handleQueueNextEpisodes()}
+                  className="pressable focus-ring rounded-full bg-[#7454FF] px-4 py-1.5 text-xs font-bold text-white hover:bg-[#8A6EFF] disabled:opacity-50"
+                >
+                  {queuingNext
+                    ? 'Enfileirando...'
+                    : `Sim, baixar ${nextEpisodesPrompt.nextEpisodes.map((ep) => ep.label).join(' e ')}`}
+                </button>
+                <button
+                  type="button"
+                  disabled={queuingNext}
+                  onClick={() => onDismissNextEpisodes?.()}
+                  className="pressable focus-ring rounded-full border border-white/15 bg-white/[0.05] px-3.5 py-1.5 text-xs font-medium text-[#D8DAE8] hover:border-white/30 hover:text-white disabled:opacity-50"
+                >
+                  Não, só o Ep 1
+                </button>
+              </div>
+            </div>
+          )}
+
+          {loading && jobs.length === 0 && !pendingDownload ? (
             <p className="text-xs text-[#6D7088]">Carregando fila...</p>
-          ) : jobs.length === 0 ? (
+          ) : jobs.length === 0 && !pendingDownload ? (
             <div className="rounded-xl border border-white/[0.07] bg-[#141422] px-5 py-12 text-center">
               <p className="font-display text-lg text-[#F4F4F8]">Nenhum download ativo</p>
               <p className="mt-1 text-xs text-[#A4A6BC]">

@@ -15,9 +15,9 @@ import type {
   DownloadCandidate,
   DownloadOptionsResponse,
   EpisodeDetail,
-  NextEpisodeOffer,
   RichDetailsResponse,
 } from '../types/curator';
+import type { NextEpisodesPromptState, PendingDownloadNotice } from './DownloadsDrawer';
 import { DiscoverPosterCard } from './DiscoverPosterCard';
 import { ArrowUpRightIcon, ChevronLeftIcon, CloseIcon, DownloadIcon, PlayIcon } from './Icons';
 import { toast } from './Toast';
@@ -26,7 +26,11 @@ interface RichDetailDrawerProps {
   item: DiscoverItem | null;
   onClose: () => void;
   onSelectSimilar: (item: DiscoverItem) => void;
-  onDownloadStarted: (opts?: { openDrawer?: boolean }) => void;
+  onDownloadStarting: (notice: PendingDownloadNotice) => void;
+  onDownloadFinished: (opts: {
+    startedCount: number;
+    nextEpisodesPrompt?: NextEpisodesPromptState | null;
+  }) => void;
 }
 
 function normalizeCast(entries?: Array<string | CastMember>): CastMember[] {
@@ -80,7 +84,8 @@ export function RichDetailDrawer({
   item,
   onClose,
   onSelectSimilar,
-  onDownloadStarted,
+  onDownloadStarting,
+  onDownloadFinished,
 }: RichDetailDrawerProps) {
   const [rendered, setRendered] = useState<DiscoverItem | null>(item);
   const [isOpen, setIsOpen] = useState(false);
@@ -97,15 +102,6 @@ export function RichDetailDrawer({
   const [candidates, setCandidates] = useState<DownloadCandidate[] | null>(null);
   const [loadingCandidates, setLoadingCandidates] = useState(false);
   const [startingId, setStartingId] = useState<string | null>(null);
-
-  // Optional follow-up prompt after Episode 1 starts: ask whether to also queue Ep 2 & Ep 3
-  const [nextEpisodesPrompt, setNextEpisodesPrompt] = useState<{
-    ep1Label: string;
-    nextEpisodes: NextEpisodeOffer[];
-    chosenResolution: number | null;
-    allowWithoutVpn: boolean;
-  } | null>(null);
-  const [queuingNextEpisodes, setQueuingNextEpisodes] = useState(false);
 
   // VPN confirmation prompt if VPN is disconnected
   const [vpnPrompt, setVpnPrompt] = useState<{
@@ -125,7 +121,6 @@ export function RichDetailDrawer({
       setTrailerWatchUrl(null);
       setOptionsData(null);
       setCandidates(null);
-      setNextEpisodesPrompt(null);
       setVpnPrompt(null);
       setActiveSeason(null);
       setEpisodes([]);
@@ -304,7 +299,18 @@ export function RichDetailDrawer({
 
   async function handleStartDownload(candidate: DownloadCandidate, allowWithoutVpn = false) {
     const key = candidate.id || candidate.title;
+    const epLabel = mediaType === 'show' ? optionsData?.episode_label || 'S01E01' : undefined;
     setStartingId(key);
+    // Open the Downloads drawer immediately on click so the user gets instant visual feedback
+    onDownloadStarting({
+      title,
+      label: epLabel,
+      mediaType,
+      statusText:
+        mediaType === 'show'
+          ? 'Iniciando o 1º episódio com prioridade máxima...'
+          : 'Enviando magnet ao motor de download...',
+    });
     try {
       const res = await startHomeDownload({
         title: originalTitle || title,
@@ -320,6 +326,7 @@ export function RichDetailDrawer({
       const startedCount = res.started?.length ?? 0;
       if (startedCount === 0) {
         toast.error(res.failed?.join(' · ') || 'Não foi possível iniciar o download');
+        onDownloadFinished({ startedCount: 0 });
         return;
       }
 
@@ -335,18 +342,25 @@ export function RichDetailDrawer({
             ? `S${String(ep1.season).padStart(2, '0')}E${String(ep1.episode).padStart(2, '0')}`
             : optionsData?.episode_label || 'S01E01';
         toast.success(`${title} ${ep1Label} iniciado com prioridade máxima!`);
-        onDownloadStarted({ openDrawer: false });
-        setNextEpisodesPrompt({
-          ep1Label,
-          nextEpisodes: res.next_episodes_available,
-          chosenResolution: res.chosen_resolution ?? candidate.parsed?.resolution ?? null,
-          allowWithoutVpn,
+        onDownloadFinished({
+          startedCount,
+          nextEpisodesPrompt: {
+            title,
+            originalTitle,
+            year,
+            imdbId: details?.imdb_id ?? rendered?.imdb_id ?? null,
+            ep1Label,
+            nextEpisodes: res.next_episodes_available,
+            chosenResolution: res.chosen_resolution ?? candidate.parsed?.resolution ?? null,
+            allowWithoutVpn,
+          },
         });
       } else {
         toast.success(`Download iniciado: ${title}`);
-        onDownloadStarted({ openDrawer: true });
+        onDownloadFinished({ startedCount });
       }
     } catch (err) {
+      onDownloadFinished({ startedCount: 0 });
       if (err instanceof ApiError && err.code === 'VPN_REQUIRED' && !allowWithoutVpn) {
         setVpnPrompt({
           message:
@@ -362,50 +376,6 @@ export function RichDetailDrawer({
       toast.error(err instanceof Error ? err.message : 'Erro ao iniciar download');
     } finally {
       setStartingId(null);
-    }
-  }
-
-  async function handleQueueNextEpisodes(allowWithoutVpnOverride?: boolean) {
-    if (!nextEpisodesPrompt) return;
-    const allowNoVpn = allowWithoutVpnOverride ?? nextEpisodesPrompt.allowWithoutVpn;
-    setQueuingNextEpisodes(true);
-    try {
-      const res = await startHomeDownload({
-        title: originalTitle || title,
-        year,
-        media_type: 'show',
-        imdb_id: details?.imdb_id ?? rendered?.imdb_id ?? null,
-        allow_without_vpn: allowNoVpn,
-        episode_offset: 1,
-        episode_count: nextEpisodesPrompt.nextEpisodes.length,
-        preferred_resolution: nextEpisodesPrompt.chosenResolution,
-      });
-      const startedCount = res.started?.length ?? 0;
-      if (startedCount > 0) {
-        toast.success(
-          `+${startedCount} episódio(s) na fila! Prioridade: 1º Ep (Máxima) → 2º Ep → 3º Ep.`,
-        );
-      } else {
-        toast.error(res.failed?.join(' · ') || 'Não foi possível adicionar os próximos episódios');
-      }
-      setNextEpisodesPrompt(null);
-      onDownloadStarted({ openDrawer: true });
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'VPN_REQUIRED' && !allowNoVpn) {
-        setVpnPrompt({
-          message:
-            err.message ||
-            'Nenhuma VPN ativa foi detectada. Deseja baixar os próximos episódios mesmo sem VPN?',
-          onConfirm: async () => {
-            setVpnPrompt(null);
-            await handleQueueNextEpisodes(true);
-          },
-        });
-        return;
-      }
-      toast.error(err instanceof Error ? err.message : 'Erro ao enfileirar episódios');
-    } finally {
-      setQueuingNextEpisodes(false);
     }
   }
 
@@ -991,69 +961,13 @@ export function RichDetailDrawer({
         )}
       </div>
 
-      {/* Optional Follow-Up Prompt: Ask whether to also download Episodes 2 & 3 */}
-      {nextEpisodesPrompt && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Baixar próximos episódios"
-          className="fixed inset-0 z-[60] flex items-center justify-center p-4"
-        >
-          <div className="fixed inset-0 bg-black/75 backdrop-blur-sm" />
-          <div className="relative z-10 w-full max-w-md rounded-2xl border border-[#7454FF]/45 bg-[#12121D] p-6 shadow-2xl">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E5A93B]/45 bg-[#E5A93B]/15 px-3 py-1 font-mono-tech text-[10.5px] font-semibold text-[#F5C518]">
-              {nextEpisodesPrompt.ep1Label} iniciado · 1ª Prioridade (Máxima)
-            </span>
-            <h3 className="mt-3 font-display text-xl font-bold text-white">
-              Quer já deixar baixando os outros {nextEpisodesPrompt.nextEpisodes.length} episódios?
-            </h3>
-            <p className="mt-2 text-xs leading-relaxed text-[#C7C9DA]">
-              O primeiro episódio já está baixando. Você também pode deixar{' '}
-              <strong className="text-white">
-                {nextEpisodesPrompt.nextEpisodes.map((ep) => ep.label).join(' e ')}
-              </strong>{' '}
-              na fila agora.
-            </p>
-            <div className="mt-3 rounded-xl border border-white/[0.08] bg-[#09090F] px-3.5 py-2.5 font-mono-tech text-[11px] text-[#A4A6BC]">
-              Ordem de prioridade automática:
-              <span className="mt-1 block text-[#E2E4F0]">
-                1º Episódio (Máxima) → 2º Episódio → 3º Episódio
-              </span>
-            </div>
-            <div className="mt-5 flex flex-col-reverse gap-2.5 sm:flex-row sm:justify-end">
-              <button
-                type="button"
-                disabled={queuingNextEpisodes}
-                onClick={() => {
-                  setNextEpisodesPrompt(null);
-                  onDownloadStarted({ openDrawer: true });
-                }}
-                className="pressable focus-ring rounded-full border border-white/15 bg-white/[0.05] px-4 py-2 text-xs font-medium text-[#D8DAE8] hover:border-white/30 hover:text-white disabled:opacity-50"
-              >
-                Não, só o Episódio 1
-              </button>
-              <button
-                type="button"
-                disabled={queuingNextEpisodes}
-                onClick={() => void handleQueueNextEpisodes()}
-                className="pressable focus-ring rounded-full bg-[#7454FF] px-5 py-2 text-xs font-bold text-white shadow-[0_8px_24px_-8px_rgba(116,84,255,0.85)] hover:bg-[#8A6EFF] disabled:opacity-50"
-              >
-                {queuingNextEpisodes
-                  ? 'Enfileirando...'
-                  : `Sim, baixar ${nextEpisodesPrompt.nextEpisodes.map((ep) => ep.label).join(' e ')}`}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* VPN Confirmation Dialog */}
       {vpnPrompt && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="Confirmação de VPN"
-          className="fixed inset-0 z-[70] flex items-center justify-center p-4"
+          className="fixed inset-0 z-[75] flex items-center justify-center p-4"
         >
           <div className="fixed inset-0 bg-black/75 backdrop-blur-sm" />
           <div className="relative z-10 w-full max-w-md rounded-2xl border border-rose-400/35 bg-[#12121D] p-6 shadow-2xl">
