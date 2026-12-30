@@ -306,10 +306,13 @@ export function RichDetailDrawer({
       title,
       label: epLabel,
       mediaType,
+      resolution: candidate.parsed?.resolution ?? candidate.resolution,
+      hdrType: candidate.parsed?.hdr_type ?? candidate.hdr_type,
+      torrentTitle: candidate.title,
       statusText:
         mediaType === 'show'
-          ? 'Iniciando o 1º episódio com prioridade máxima...'
-          : 'Enviando magnet ao motor de download...',
+          ? 'Procurando seeders e baixando metadados do 1º episódio...'
+          : 'Procurando seeders e baixando metadados do magnet...',
     });
     try {
       const res = await startHomeDownload({

@@ -1549,6 +1549,7 @@ class CuratorOrchestrator:
                 "season": need.season if need.media_type == "show" else None,
                 "episode": need.episode if need.media_type == "show" else None,
                 "video_only_filter": cfg.qbittorrent.video_only_filter,
+                "metadata_wait_seconds": 1.5,
             }
             if getattr(self.embedded_engine, "engine_backend", "") == "libtorrent":
                 add_kwargs["vpn_ipv4"] = vpn.get("active_ipv4")

@@ -91,7 +91,7 @@ def extract_drive_root(path_str: str) -> str:
 
     # Explicit Windows drive letter (works even when running tests on POSIX)
     if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
-        return f"{cleaned[0].upper()}\\"
+        return f"{cleaned[0].upper()}:\\"
 
     p = Path(cleaned)
     if p.drive:

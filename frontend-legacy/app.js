@@ -1925,11 +1925,13 @@ function renderDownloadsDrawer() {
       const liveLine =
         j.status === "downloading"
           ? `<div class="row between" style="font-size:12px;">
-               <span>${j.download_speed_mb_s > 0 ? `<strong>${j.download_speed_mb_s.toFixed(2)} MB/s</strong>` : "Conectando aos peers..."}${eta ? ` · ⏳ ${eta}` : ""}</span>
+               <span>${j.download_speed_mb_s > 0 ? `<strong>${j.download_speed_mb_s.toFixed(2)} MB/s</strong>` : peersStr ? `Conectado a ${peersStr} — iniciando transferência...` : "Procurando seeders e conectando aos peers..."}${eta ? ` · ⏳ ${eta}` : ""}</span>
                <span class="muted">${peersStr || `${j.progress.toFixed(1)}%`}</span>
              </div>`
           : j.status === "inspecting"
-          ? `<div class="muted" style="font-size:11.5px;">${peersStr ? `Conectado a ${peersStr}` : "Obtendo metadados no DHT/trackers..."}</div>`
+          ? `<div class="muted" style="font-size:11.5px;">${peersStr ? `Baixando metadados do magnet (${peersStr})...` : "Procurando seeders e baixando metadados do magnet (DHT/trackers)..."}</div>`
+          : j.status === "queued"
+          ? `<div class="muted" style="font-size:11.5px;">Na fila — procurando seeders e preparando início do download...</div>`
           : "";
 
       const engBadge = j.engine === "embedded" ? "⚡ libtorrent" : "qBittorrent";

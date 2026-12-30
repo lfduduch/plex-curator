@@ -1,8 +1,16 @@
 from pathlib import Path
 from backend.config import DiskSettings
 from backend.database import Database
-from backend.disk_manager import DiskManager, classify_disk_safety
+from backend.disk_manager import DiskManager, classify_disk_safety, extract_drive_root
 from backend.models import DiskInfo
+
+
+def test_extract_drive_root_windows_and_posix():
+    assert extract_drive_root(r"H:\Filmes") == "H:\\"
+    assert extract_drive_root(r"e:\Filmes_SSD") == "E:\\"
+    assert extract_drive_root("p:/Media") == "P:\\"
+    assert extract_drive_root(r"\\NAS01\Media") == r"\\NAS01\Media"
+    assert extract_drive_root("/Volumes/MediaSSD/Movies") == "/Volumes/MediaSSD"
 
 
 def test_blocks_google_drive_lucidlink_and_network():
