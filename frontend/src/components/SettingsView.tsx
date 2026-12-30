@@ -245,7 +245,7 @@ export function SettingsView({ status, onRefreshStatus, onOpenOnboarding }: Sett
               Discos permitidos: {status?.disks_allowed ?? 0}
             </span>
             <span className="rounded bg-white/[0.04] px-2 py-1">
-              Versão: v{status?.version ?? '1.2.4'}
+              Versão: v{status?.version ?? '1.2.5'}
             </span>
           </div>
         </div>
@@ -258,7 +258,7 @@ export function SettingsView({ status, onRefreshStatus, onOpenOnboarding }: Sett
             <h2 className="text-sm font-medium text-[#F4F4F8]">Atualizações do Plex Curator</h2>
             <p className="mt-1 text-xs text-[#A4A6BC]">
               {updateMsg ||
-                `Versão atual v${status?.version ?? '1.2.4'} · Escolha se novas versões devem ser baixadas e instaladas automaticamente ou apenas sob demanda.`}
+                `Versão atual v${status?.version ?? '1.2.5'} · Escolha se novas versões devem ser baixadas e instaladas automaticamente ou apenas sob demanda.`}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

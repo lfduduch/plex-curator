@@ -27,7 +27,10 @@ export function DiscoverPosterCard({
   variant = 'rail',
 }: DiscoverPosterCardProps) {
   const [imgErr, setImgErr] = useState(false);
-  const posterSrc = resolveImageUrl(item.poster_url ?? item.thumb);
+  const posterSrc = resolveImageUrl(
+    item.poster_url ?? item.thumb,
+    variant === 'grid' ? 'poster_grid' : 'poster_card',
+  );
   const imdb = getImdb(item);
   const rt = getRt(item);
   const owned = Boolean(item.in_library || item.in_plex);
@@ -63,6 +66,7 @@ export function DiscoverPosterCard({
             src={posterSrc}
             alt={item.title}
             loading="lazy"
+            decoding="async"
             onError={() => setImgErr(true)}
             className="poster-media h-full w-full object-cover"
           />
@@ -148,7 +152,7 @@ export function ContinueWatchingCard({
   onSelect: (item: DiscoverItem) => void;
 }) {
   const [imgErr, setImgErr] = useState(false);
-  const artSrc = resolveImageUrl(item.art_url ?? item.poster_url);
+  const artSrc = resolveImageUrl(item.art_url ?? item.poster_url, 'landscape_card');
   const progress = Math.max(0, Math.min(100, item.progress_pct ?? 0));
 
   return (
@@ -163,6 +167,7 @@ export function ContinueWatchingCard({
             src={artSrc}
             alt={item.title}
             loading="lazy"
+            decoding="async"
             onError={() => setImgErr(true)}
             className="poster-media h-full w-full object-cover"
           />

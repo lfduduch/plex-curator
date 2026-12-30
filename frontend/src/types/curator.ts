@@ -387,8 +387,10 @@ export interface InboxResponse {
 
 export interface SearchResponse {
   query: string;
-  results: DiscoverItem[];
+  results?: DiscoverItem[];
   in_plex?: DiscoverItem[];
+  discover_items?: DiscoverItem[];
+  local_items?: DiscoverItem[];
 }
 
 export interface AppConfigResponse {

@@ -47,15 +47,19 @@ export function SpotlightSearch({ open, onClose, onSelectItem }: SpotlightSearch
       searchUnified(trimmed)
         .then((res) => {
           if (cancelled) return;
-          const combined = [...(res.in_plex ?? []), ...(res.results ?? [])];
+          const local = res.in_plex ?? res.local_items ?? [];
+          const global = res.results ?? res.discover_items ?? [];
+          const combined = [...local, ...global];
           const seen = new Set<string>();
           const unique = combined.filter((it) => {
-            const k = `${it.title.toLowerCase()}::${it.year ?? ''}`;
+            const k = it.imdb_id
+              ? `imdb:${it.imdb_id}`
+              : `${it.media_type ?? 'movie'}::${it.title.toLowerCase()}::${it.year ?? ''}`;
             if (seen.has(k)) return false;
             seen.add(k);
             return true;
           });
-          setResults(unique.slice(0, 12));
+          setResults(unique.slice(0, 24));
         })
         .catch(() => {
           if (!cancelled) setResults([]);
@@ -119,7 +123,7 @@ export function SpotlightSearch({ open, onClose, onSelectItem }: SpotlightSearch
           ) : (
             <ul className="space-y-1">
               {results.map((item, idx) => {
-                const thumb = resolveImageUrl(item.poster_url ?? item.thumb);
+                const thumb = resolveImageUrl(item.poster_url ?? item.thumb, 'spotlight');
                 const owned = Boolean(item.in_library || item.in_plex);
                 return (
                   <li key={item.rating_key ?? item.title + idx}>
@@ -133,16 +137,34 @@ export function SpotlightSearch({ open, onClose, onSelectItem }: SpotlightSearch
                     >
                       <div className="h-12 w-8 shrink-0 overflow-hidden rounded bg-[#191928]">
                         {thumb && (
-                          <img src={thumb} alt="" className="h-full w-full object-cover" />
+                          <img
+                            src={thumb}
+                            alt=""
+                            loading="lazy"
+                            decoding="async"
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none';
+                            }}
+                            className="h-full w-full object-cover"
+                          />
                         )}
                       </div>
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-medium text-[#F4F4F8]">{item.title}</p>
+                        <p className="truncate text-sm font-medium text-[#F4F4F8]">
+                          {item.title}
+                          {item.original_title &&
+                            item.original_title.toLowerCase() !== item.title.toLowerCase() && (
+                              <span className="ml-1.5 text-xs font-normal text-[#6D7088]">
+                                ({item.original_title})
+                              </span>
+                            )}
+                        </p>
                         <p className="truncate text-xs text-[#6D7088]">
                           {[
                             item.media_type === 'show' ? 'Série' : 'Filme',
                             item.year,
                             item.ratings?.imdb ? `★ ${item.ratings.imdb.toFixed(1)}` : null,
+                            item.ratings?.rt_critic ? `🍅 ${Math.round(item.ratings.rt_critic)}%` : null,
                           ]
                             .filter(Boolean)
                             .join(' · ')}
@@ -162,7 +184,7 @@ export function SpotlightSearch({ open, onClose, onSelectItem }: SpotlightSearch
         </div>
 
         <div className="flex items-center justify-between border-t border-white/[0.07] bg-[#0E1015] px-4 py-2 text-[11px] text-[#6D7088]">
-          <span>Busca unificada (Plex + Catálogo Global)</span>
+          <span>Busca global (Plex · IMDb · JustWatch · Cinemeta · TVMaze)</span>
           <span className="font-mono-tech">ESC</span>
         </div>
       </div>

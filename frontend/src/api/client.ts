@@ -67,23 +67,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-export function resolveImageUrl(path: string | null | undefined): string | null {
-  if (!path) return null;
-  const trimmed = path.trim();
-  if (!trimmed) return null;
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('data:image/') ||
-    trimmed.startsWith('/api/plex/image')
-  ) {
-    return trimmed;
-  }
-  if (trimmed.startsWith('/library/') || trimmed.startsWith('/photo/')) {
-    return `/api/plex/image?path=${encodeURIComponent(trimmed)}`;
-  }
-  return null;
-}
+export { resolveImageUrl, type ImagePreset } from '../utils/imageUrl';
 
 // --- Core Plex Curator Backend API (backend/app.py) ---
 

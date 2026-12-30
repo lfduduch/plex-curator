@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { cn } from '../utils/cn';
-import { getExplorePage, getLibraryStorage, resolveImageUrl } from '../api/client';
+import { getExplorePage, getLibraryStorage, resolveImageUrl, searchUnified } from '../api/client';
 import type { DiscoverItem, HomeFeedResponse } from '../types/curator';
 import {
   buildCuratorProgram,
@@ -29,6 +29,7 @@ export function CinephileCuradoriaView({ home, onSelectItem }: CinephileCuradori
 
   const [extraCatalog, setExtraCatalog] = useState<DiscoverItem[]>([]);
   const [plexItems, setPlexItems] = useState<DiscoverItem[]>([]);
+  const [remoteSearchItems, setRemoteSearchItems] = useState<DiscoverItem[]>([]);
   const [enriching, setEnriching] = useState(true);
 
   useEffect(() => {
@@ -81,6 +82,31 @@ export function CinephileCuradoriaView({ home, onSelectItem }: CinephileCuradori
     };
   }, []);
 
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      setRemoteSearchItems([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      searchUnified(trimmed)
+        .then((res) => {
+          if (cancelled) return;
+          const local = res.in_plex ?? res.local_items ?? [];
+          const global = res.results ?? res.discover_items ?? [];
+          setRemoteSearchItems([...local, ...global]);
+        })
+        .catch(() => {
+          if (!cancelled) setRemoteSearchItems([]);
+        });
+    }, 260);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query]);
+
   const catalogPool = useMemo(() => {
     const homeItems: DiscoverItem[] = home
       ? [
@@ -94,8 +120,8 @@ export function CinephileCuradoriaView({ home, onSelectItem }: CinephileCuradori
           ...(home.genre_lanes ?? []).flatMap((l) => l.items ?? []),
         ]
       : [];
-    return mergeCuratorCatalog([homeItems, extraCatalog, plexItems]);
-  }, [home, extraCatalog, plexItems]);
+    return mergeCuratorCatalog([homeItems, extraCatalog, plexItems, remoteSearchItems]);
+  }, [home, extraCatalog, plexItems, remoteSearchItems]);
 
   const program = useMemo(
     () =>
@@ -121,15 +147,15 @@ export function CinephileCuradoriaView({ home, onSelectItem }: CinephileCuradori
 
   const featured = program.featured;
   const featuredBackdrop = featured
-    ? resolveImageUrl(featured.item.art_url ?? featured.item.poster_url)
+    ? resolveImageUrl(featured.item.art_url ?? featured.item.poster_url, 'backdrop_card')
     : null;
   const featuredPoster = featured
-    ? resolveImageUrl(featured.item.poster_url ?? featured.item.thumb)
+    ? resolveImageUrl(featured.item.poster_url ?? featured.item.thumb, 'poster_card')
     : null;
 
   const companion = program.doubleFeature?.companion ?? null;
   const companionPoster = companion
-    ? resolveImageUrl(companion.item.poster_url ?? companion.item.thumb)
+    ? resolveImageUrl(companion.item.poster_url ?? companion.item.thumb, 'poster_sm')
     : null;
 
   return (
@@ -311,6 +337,7 @@ export function CinephileCuradoriaView({ home, onSelectItem }: CinephileCuradori
                 <img
                   src={featuredBackdrop}
                   alt=""
+                  decoding="async"
                   className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-30"
                 />
               )}
@@ -333,6 +360,7 @@ export function CinephileCuradoriaView({ home, onSelectItem }: CinephileCuradori
                       <img
                         src={featuredPoster}
                         alt={featured.item.title}
+                        decoding="async"
                         className="poster-media h-full w-full object-cover"
                       />
                     ) : (
@@ -424,6 +452,8 @@ export function CinephileCuradoriaView({ home, onSelectItem }: CinephileCuradori
                           <img
                             src={companionPoster}
                             alt={companion.item.title}
+                            loading="lazy"
+                            decoding="async"
                             className="poster-media h-full w-full object-cover"
                           />
                         ) : (

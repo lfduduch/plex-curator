@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { cn } from '../utils/cn';
 import type { MediaItem } from '../types/media';
 import { buildPosterTheme } from '../domain/media';
+import { resolveImageUrl } from '../api/client';
 
 interface PosterArtworkProps {
   movie: MediaItem;
@@ -19,7 +20,11 @@ function canLoadImageUrl(url: string | null): boolean {
 export function PosterArtwork({ movie, size = 'card', className }: PosterArtworkProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const theme = buildPosterTheme(movie);
-  const showImage = canLoadImageUrl(movie.thumb_url) && !imgFailed;
+  const canLoad = canLoadImageUrl(movie.thumb_url);
+  const resolvedSrc = canLoad
+    ? resolveImageUrl(movie.thumb_url, size === 'featured' ? 'poster_grid' : 'poster_card')
+    : null;
+  const showImage = Boolean(resolvedSrc) && !imgFailed;
 
   const directorLine = movie.directors[0] ?? movie.studio ?? '';
   const genreLine =
@@ -35,9 +40,10 @@ export function PosterArtwork({ movie, size = 'card', className }: PosterArtwork
     >
       {showImage ? (
         <img
-          src={movie.thumb_url ?? ''}
+          src={resolvedSrc ?? ''}
           alt={movie.title}
           loading="lazy"
+          decoding="async"
           onError={() => setImgFailed(true)}
           className="poster-media h-full w-full object-cover"
         />

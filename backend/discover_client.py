@@ -9,6 +9,7 @@ import urllib.parse
 from typing import Any, Optional
 import httpx
 
+from backend.catalog_providers import MultiRepoCatalogClient, merge_catalog_items
 from backend.config import PlexSettings
 from backend.plex_oauth import extract_plex_fallback_urls, is_local_https_url
 
@@ -396,6 +397,7 @@ class HomeDiscoverService:
         self._explore_exhausted: bool = False
         self._scoped_pools: dict[str, dict[str, Any]] = {}
         self._wave_lock = asyncio.Lock()
+        self._catalog = MultiRepoCatalogClient()
 
     def invalidate_cache(self) -> None:
         self._cache = None
@@ -845,7 +847,19 @@ class HomeDiscoverService:
         - min_rating: minimum IMDb score (0.0..9.5)
         """
         if not self._explore_pool or not self._last_profile:
-            await self.get_home_feed(plex_cfg, force_refresh=False)
+            if plex_cfg.token.strip():
+                try:
+                    await self.get_home_feed(plex_cfg, force_refresh=False)
+                except Exception:
+                    pass
+            if not self._last_profile:
+                self._last_profile = {
+                    "owned_guids": set(),
+                    "owned_titles": set(),
+                    "top_genres": [],
+                    "seed_items": [],
+                    "all_seed_items": [],
+                }
 
         page = max(1, page)
         page_size = max(12, min(48, page_size))
@@ -880,12 +894,19 @@ class HomeDiscoverService:
                     and attempts < 2
                 ):
                     attempts += 1
-                    added = await self._fetch_scoped_explore_wave(plex_cfg, bucket, clean_coll, clean_genre)
-                    if added == 0 and bucket["wave"] >= 5:
+                    added = await self._fetch_scoped_explore_wave(
+                        plex_cfg,
+                        bucket,
+                        clean_coll,
+                        clean_genre,
+                        media_type=media_type,
+                        min_imdb=min_imdb,
+                    )
+                    if added == 0 and bucket["wave"] >= 30:
                         bucket["exhausted"] = True
                         break
                 source_items = bucket["items"]
-                exhausted = bucket["exhausted"] or bucket["wave"] >= 5
+                exhausted = bucket["exhausted"] or bucket["wave"] >= 30
             else:
                 attempts = 0
                 while (
@@ -894,12 +915,16 @@ class HomeDiscoverService:
                     and attempts < 2
                 ):
                     attempts += 1
-                    added = await self._fetch_next_explore_wave(plex_cfg)
-                    if added == 0 and self._explore_wave >= 7:
+                    added = await self._fetch_next_explore_wave(
+                        plex_cfg,
+                        media_type=media_type,
+                        min_imdb=min_imdb,
+                    )
+                    if added == 0 and self._explore_wave >= 35:
                         self._explore_exhausted = True
                         break
                 source_items = self._explore_pool
-                exhausted = self._explore_exhausted or self._explore_wave >= 7
+                exhausted = self._explore_exhausted or self._explore_wave >= 35
 
         filtered = self._filter_explore_list(source_items, media_type, min_imdb, clean_coll, clean_genre)
         ordered = sort_explore_items(filtered, clean_sort)
@@ -968,14 +993,26 @@ class HomeDiscoverService:
         bucket: dict[str, Any],
         collection: str,
         genre_slug: str,
+        media_type: str = "all",
+        min_imdb: float = 0.0,
     ) -> int:
-        """Fetch deeper Plex Discover waves tailored to a specific genre, Trending, or Must-Watch Classics."""
+        """Fetch deeper multi-repository waves (JustWatch + Cinemeta/IMDb + Plex Discover)."""
         profile = self._last_profile or {"owned_guids": set(), "owned_titles": set(), "top_genres": []}
         bucket["wave"] += 1
         wave = bucket["wave"]
         current_year = datetime.now().year
-        headers = self._headers(plex_cfg.token)
+        has_token = bool(plex_cfg.token.strip())
+        headers = self._headers(plex_cfg.token) if has_token else {}
         start_offset = (wave - 1) * 25
+
+        # Always fetch deep multi-repo catalog wave (JustWatch + Cinemeta) in parallel
+        multi_repo_task = self._catalog.browse_wave(
+            wave=wave,
+            collection=collection,
+            genre_slug=genre_slug,
+            media_type=media_type,
+            min_imdb=min_imdb,
+        )
 
         # Map sub-genres onto valid Plex Discover category slugs
         slug_map = {
@@ -986,90 +1023,90 @@ class HomeDiscoverService:
         discover_slug = slug_map.get(genre_slug, genre_slug)
 
         endpoints: list[tuple[str, str, dict[str, Any]]] = []
-        if discover_slug:
-            endpoints.extend(
-                [
-                    ("popular", f"/library/categories/{discover_slug}/genre-popular", {"count": 30, "X-Plex-Container-Start": start_offset, "X-Plex-Container-Size": 30}),
-                    ("trending", f"/library/categories/{discover_slug}/trending-{discover_slug}", {"count": 30, "X-Plex-Container-Start": start_offset, "X-Plex-Container-Size": 30}),
-                    ("recent", f"/library/categories/{discover_slug}/recently-released", {"count": 30, "X-Plex-Container-Start": start_offset, "X-Plex-Container-Size": 30}),
-                ]
-            )
-        elif collection == "trending":
-            if wave == 1:
-                # Seed Explorar 'Em Alta Agora' directly from live JustWatch Brazil & Global charts!
-                try:
-                    async with httpx.AsyncClient(timeout=12.0, headers=headers) as _jw_c:
-                        jw_pack = await self._fetch_home_trending_and_top10(_jw_c, current_year=current_year)
-                    jw_added = 0
-                    for it in (jw_pack.get("trending_now") or []) + (jw_pack.get("top_10_movies") or []) + (jw_pack.get("top_10_shows") or []):
-                        k = str(it.get("rating_key") or it.get("imdb_id") or _norm_title(it.get("title", "")))
-                        if not k or k in bucket["seen"]:
-                            continue
-                        bucket["seen"].add(k)
-                        bucket["items"].append(it)
-                        jw_added += 1
-                    if jw_added >= 20:
-                        return jw_added
-                except Exception:
-                    pass
-                endpoints.append(("trending", f"/hubs/sections/home/best-movies-of-{current_year}", {"count": 40}))
-            slugs = ["drama", "action", "thriller", "sci-fi-and-fantasy", "comedy", "crime", "horror", "animation"]
-            batch = slugs[((wave - 1) * 3) % len(slugs) : ((wave - 1) * 3) % len(slugs) + 3]
-            for sl in batch:
-                endpoints.append(("trending", f"/library/categories/{sl}/recently-released", {"count": 30, "X-Plex-Container-Start": start_offset, "X-Plex-Container-Size": 30}))
-        else:
-            # must_watch (All-Time Must-Watch Classics across all top genres!)
-            all_slugs = ["drama", "crime", "sci-fi-and-fantasy", "thriller", "action", "comedy", "animation", "war", "documentary", "horror", "romance", "western"]
-            batch = all_slugs[((wave - 1) * 4) % len(all_slugs) : ((wave - 1) * 4) % len(all_slugs) + 4]
-            for sl in batch:
-                endpoints.append(("popular", f"/library/categories/{sl}/genre-popular", {"count": 35, "X-Plex-Container-Start": start_offset, "X-Plex-Container-Size": 35}))
+        if has_token and wave <= 6:
+            if discover_slug:
+                endpoints.extend(
+                    [
+                        ("popular", f"/library/categories/{discover_slug}/genre-popular", {"count": 30, "X-Plex-Container-Start": start_offset, "X-Plex-Container-Size": 30}),
+                        ("trending", f"/library/categories/{discover_slug}/trending-{discover_slug}", {"count": 30, "X-Plex-Container-Start": start_offset, "X-Plex-Container-Size": 30}),
+                        ("recent", f"/library/categories/{discover_slug}/recently-released", {"count": 30, "X-Plex-Container-Start": start_offset, "X-Plex-Container-Size": 30}),
+                    ]
+                )
+            elif collection == "trending":
+                if wave == 1:
+                    endpoints.append(("trending", f"/hubs/sections/home/best-movies-of-{current_year}", {"count": 40}))
+                slugs = ["drama", "action", "thriller", "sci-fi-and-fantasy", "comedy", "crime", "horror", "animation"]
+                batch = slugs[((wave - 1) * 3) % len(slugs) : ((wave - 1) * 3) % len(slugs) + 3]
+                for sl in batch:
+                    endpoints.append(("trending", f"/library/categories/{sl}/recently-released", {"count": 30, "X-Plex-Container-Start": start_offset, "X-Plex-Container-Size": 30}))
+            else:
+                all_slugs = ["drama", "crime", "sci-fi-and-fantasy", "thriller", "action", "comedy", "animation", "war", "documentary", "horror", "romance", "western"]
+                batch = all_slugs[((wave - 1) * 4) % len(all_slugs) : ((wave - 1) * 4) % len(all_slugs) + 4]
+                for sl in batch:
+                    endpoints.append(("popular", f"/library/categories/{sl}/genre-popular", {"count": 35, "X-Plex-Container-Start": start_offset, "X-Plex-Container-Size": 35}))
 
-        raw_new: dict[str, dict[str, Any]] = {}
-        async with httpx.AsyncClient(timeout=20.0, headers=headers, follow_redirects=True) as client:
-            resps = await asyncio.gather(
-                *(client.get(f"{_DISCOVER_BASE}{path}", params=params) for _, path, params in endpoints),
-                return_exceptions=True,
-            )
-            for (lane, _, _), resp in zip(endpoints, resps):
-                if not isinstance(resp, httpx.Response) or resp.status_code != 200:
-                    continue
-                try:
-                    items = resp.json().get("MediaContainer", {}).get("Metadata", []) or []
-                except Exception:
-                    continue
-                for m in items:
-                    mtype = m.get("type")
-                    if mtype not in ("movie", "show"):
+        async def _fetch_plex_discover_scoped() -> list[dict[str, Any]]:
+            if not endpoints:
+                return []
+            raw_new: dict[str, dict[str, Any]] = {}
+            async with httpx.AsyncClient(timeout=18.0, headers=headers, follow_redirects=True) as client:
+                resps = await asyncio.gather(
+                    *(client.get(f"{_DISCOVER_BASE}{path}", params=params) for _, path, params in endpoints),
+                    return_exceptions=True,
+                )
+                for (lane, _, _), resp in zip(endpoints, resps):
+                    if not isinstance(resp, httpx.Response) or resp.status_code != 200:
                         continue
-                    rk = str(m.get("ratingKey") or "").strip()
-                    title = str(m.get("title") or "").strip()
-                    thumb = m.get("thumb")
-                    if not rk or not title or not thumb or rk in bucket["seen"]:
+                    try:
+                        items = resp.json().get("MediaContainer", {}).get("Metadata", []) or []
+                    except Exception:
                         continue
-                    year = int(m["year"]) if m.get("year") else None
-                    if year and year > current_year:
-                        continue
-                    if rk not in raw_new:
-                        raw_new[rk] = {
-                            "rating_key": rk,
-                            "title": title,
-                            "year": year,
-                            "media_type": mtype,
-                            "poster_url": thumb,
-                            "art_url": m.get("art"),
-                            "summary": m.get("summary") or "",
-                            "seed_source": None,
-                            "lanes": {lane},
-                            "prelim_ratings": parse_plex_ratings(m),
-                        }
-            if not raw_new:
-                return 0
-            enriched = await self._enrich_candidates_batch(client, dict(list(raw_new.items())[:85]))
+                    for m in items:
+                        mtype = m.get("type")
+                        if mtype not in ("movie", "show"):
+                            continue
+                        rk = str(m.get("ratingKey") or "").strip()
+                        title = str(m.get("title") or "").strip()
+                        thumb = m.get("thumb")
+                        if not rk or not title or not thumb or rk in bucket["seen"]:
+                            continue
+                        year = int(m["year"]) if m.get("year") else None
+                        if year and year > current_year:
+                            continue
+                        if rk not in raw_new:
+                            raw_new[rk] = {
+                                "rating_key": rk,
+                                "title": title,
+                                "year": year,
+                                "media_type": mtype,
+                                "poster_url": thumb,
+                                "art_url": m.get("art"),
+                                "summary": m.get("summary") or "",
+                                "seed_source": None,
+                                "lanes": {lane},
+                                "prelim_ratings": parse_plex_ratings(m),
+                            }
+                if not raw_new:
+                    return []
+                return await self._enrich_candidates_batch(client, dict(list(raw_new.items())[:85]))
+
+        plex_enriched, multi_items = await asyncio.gather(
+            _fetch_plex_discover_scoped(),
+            multi_repo_task,
+            return_exceptions=True,
+        )
+        combined = merge_catalog_items(
+            [
+                plex_enriched if isinstance(plex_enriched, list) else [],
+                multi_items if isinstance(multi_items, list) else [],
+            ]
+        )
 
         added = 0
-        for item in enriched:
-            rk = item.get("rating_key")
-            if not rk or rk in bucket["seen"]:
+        for item in combined:
+            dedup_key = str(item.get("imdb_id") or item.get("rating_key") or _norm_title(item.get("title", "")))
+            rk = str(item.get("rating_key") or dedup_key)
+            if not dedup_key or dedup_key in bucket["seen"] or rk in bucket["seen"]:
                 continue
             r = item.get("ratings") or {}
             imdb = r.get("imdb") or 0
@@ -1080,25 +1117,30 @@ class HomeDiscoverService:
                 item["reason"] = "🏆 Imperdível — Aclamado pela Crítica"
                 item["match_score"] = round(min(100.0, (imdb * 7.5) + (rt * 0.25)), 1)
             else:
-                item["reason"] = "🔥 Em Alta Agora" if collection == "trending" else (_GENRE_LABEL_BY_SLUG.get(genre_slug, "Recomendado"))
+                item["reason"] = "🔥 Em Alta Agora" if collection == "trending" else (_GENRE_LABEL_BY_SLUG.get(genre_slug, "Catálogo Global"))
                 item["match_score"] = round(min(100.0, (imdb * 7.0) + (rt * 0.25)), 1)
                 if collection == "trending":
                     item["hype"] = True
+            bucket["seen"].add(dedup_key)
             bucket["seen"].add(rk)
             bucket["items"].append(item)
             added += 1
         return added
 
-    async def _fetch_next_explore_wave(self, plex_cfg: PlexSettings) -> int:
-        """Fetch a deeper wave of Plex Discover recommendations and append unique high-rated items."""
-        profile = self._last_profile
-        if not profile:
-            return 0
+    async def _fetch_next_explore_wave(
+        self,
+        plex_cfg: PlexSettings,
+        media_type: str = "all",
+        min_imdb: float = 0.0,
+    ) -> int:
+        """Fetch a deeper multi-repository wave (JustWatch + Cinemeta/IMDb + Plex Discover)."""
+        profile = self._last_profile or {"owned_guids": set(), "owned_titles": set(), "top_genres": []}
 
         self._explore_wave += 1
         wave = self._explore_wave
         current_year = datetime.now().year
-        headers = self._headers(plex_cfg.token)
+        has_token = bool(plex_cfg.token.strip())
+        headers = self._headers(plex_cfg.token) if has_token else {}
 
         all_fallback_slugs = [
             "drama",
@@ -1119,104 +1161,126 @@ class HomeDiscoverService:
         top_slug_set = set(user_slugs[:6] or ordered_slugs[:4])
         all_seeds = profile.get("all_seed_items") or profile.get("seed_items") or []
 
-        # Vary genres, container start offsets, and endpoints across waves for deep diversity
-        start_offset = ((wave - 1) // 2) * 20
-        slug_batch_start = ((wave - 1) * 3) % len(ordered_slugs)
-        wave_slugs = [ordered_slugs[(slug_batch_start + i) % len(ordered_slugs)] for i in range(4)]
+        owned_guids = profile.get("owned_guids") or set()
+        owned_titles = profile.get("owned_titles") or set()
 
-        tasks: list[tuple[str, Optional[str], Any]] = []
-        async with httpx.AsyncClient(timeout=20.0, headers=headers, follow_redirects=True) as client:
-            for slug in wave_slugs:
-                for lane, path in (
-                    ("popular", f"/library/categories/{slug}/genre-popular"),
-                    ("trending", f"/library/categories/{slug}/trending-{slug}"),
-                    ("recent", f"/library/categories/{slug}/recently-released"),
-                ):
+        multi_repo_task = self._catalog.browse_wave(
+            wave=wave,
+            collection="recommended",
+            genre_slug="",
+            media_type=media_type,
+            min_imdb=min_imdb,
+        )
+
+        async def _fetch_plex_wave() -> list[dict[str, Any]]:
+            if not has_token or wave > 7:
+                return []
+            start_offset = ((wave - 1) // 2) * 20
+            slug_batch_start = ((wave - 1) * 3) % len(ordered_slugs)
+            wave_slugs = [ordered_slugs[(slug_batch_start + i) % len(ordered_slugs)] for i in range(4)]
+
+            tasks: list[tuple[str, Optional[str], Any]] = []
+            async with httpx.AsyncClient(timeout=18.0, headers=headers, follow_redirects=True) as client:
+                for slug in wave_slugs:
+                    for lane, path in (
+                        ("popular", f"/library/categories/{slug}/genre-popular"),
+                        ("trending", f"/library/categories/{slug}/trending-{slug}"),
+                        ("recent", f"/library/categories/{slug}/recently-released"),
+                    ):
+                        tasks.append(
+                            (
+                                lane,
+                                None,
+                                client.get(
+                                    f"{_DISCOVER_BASE}{path}",
+                                    params={
+                                        "count": 25,
+                                        "X-Plex-Container-Start": start_offset,
+                                        "X-Plex-Container-Size": 25,
+                                    },
+                                ),
+                            )
+                        )
+
+                seed_start = ((wave - 2) * 5) % max(1, len(all_seeds))
+                wave_seeds = all_seeds[seed_start : seed_start + 5]
+                endpoint_suffix = "similar" if wave % 2 == 1 else "more-from-credits"
+                for seed in wave_seeds:
                     tasks.append(
                         (
-                            lane,
-                            None,
+                            "seed",
+                            seed["title"],
                             client.get(
-                                f"{_DISCOVER_BASE}{path}",
-                                params={
-                                    "count": 25,
-                                    "X-Plex-Container-Start": start_offset,
-                                    "X-Plex-Container-Size": 25,
-                                },
+                                f"{_DISCOVER_BASE}/library/metadata/{seed['guid_id']}/{endpoint_suffix}",
+                                params={"count": 20},
                             ),
                         )
                     )
 
-            # Rotate through deeper seeds using /similar and /more-from-credits
-            seed_start = ((wave - 2) * 5) % max(1, len(all_seeds))
-            wave_seeds = all_seeds[seed_start : seed_start + 5]
-            endpoint_suffix = "similar" if wave % 2 == 1 else "more-from-credits"
-            for seed in wave_seeds:
-                tasks.append(
-                    (
-                        "seed",
-                        seed["title"],
-                        client.get(
-                            f"{_DISCOVER_BASE}/library/metadata/{seed['guid_id']}/{endpoint_suffix}",
-                            params={"count": 20},
-                        ),
-                    )
-                )
+                responses = await asyncio.gather(*(t[2] for t in tasks), return_exceptions=True)
+                raw_new: dict[str, dict[str, Any]] = {}
 
-            responses = await asyncio.gather(*(t[2] for t in tasks), return_exceptions=True)
+                for (lane, seed_title, _), resp in zip(tasks, responses):
+                    if not isinstance(resp, httpx.Response) or resp.status_code != 200:
+                        continue
+                    try:
+                        items = resp.json().get("MediaContainer", {}).get("Metadata", []) or []
+                    except Exception:
+                        continue
+                    for m in items:
+                        mtype = m.get("type")
+                        if mtype not in ("movie", "show"):
+                            continue
+                        rk = str(m.get("ratingKey") or "").strip()
+                        title = str(m.get("title") or "").strip()
+                        if not rk or not title:
+                            continue
+                        if rk in self._explore_seen_keys or rk in owned_guids or _norm_title(title) in owned_titles:
+                            continue
+                        year = m.get("year")
+                        if year and int(year) > current_year:
+                            continue
+                        thumb = m.get("thumb")
+                        if not thumb:
+                            continue
+                        if rk not in raw_new:
+                            raw_new[rk] = {
+                                "rating_key": rk,
+                                "title": title,
+                                "year": int(year) if year else None,
+                                "media_type": mtype,
+                                "poster_url": thumb,
+                                "art_url": m.get("art"),
+                                "summary": m.get("summary") or "",
+                                "seed_source": seed_title,
+                                "lanes": {lane},
+                                "prelim_ratings": parse_plex_ratings(m),
+                            }
 
-            owned_guids = profile["owned_guids"]
-            owned_titles = profile["owned_titles"]
-            raw_new: dict[str, dict[str, Any]] = {}
+                if not raw_new:
+                    return []
+                top_new = dict(list(raw_new.items())[:75])
+                return await self._enrich_candidates_batch(client, top_new)
 
-            for (lane, seed_title, _), resp in zip(tasks, responses):
-                if not isinstance(resp, httpx.Response) or resp.status_code != 200:
-                    continue
-                try:
-                    items = resp.json().get("MediaContainer", {}).get("Metadata", []) or []
-                except Exception:
-                    continue
-                for m in items:
-                    mtype = m.get("type")
-                    if mtype not in ("movie", "show"):
-                        continue
-                    rk = str(m.get("ratingKey") or "").strip()
-                    title = str(m.get("title") or "").strip()
-                    if not rk or not title:
-                        continue
-                    if rk in self._explore_seen_keys or rk in owned_guids or _norm_title(title) in owned_titles:
-                        continue
-                    year = m.get("year")
-                    if year and int(year) > current_year:
-                        continue
-                    thumb = m.get("thumb")
-                    if not thumb:
-                        continue
-                    if rk not in raw_new:
-                        raw_new[rk] = {
-                            "rating_key": rk,
-                            "title": title,
-                            "year": int(year) if year else None,
-                            "media_type": mtype,
-                            "poster_url": thumb,
-                            "art_url": m.get("art"),
-                            "summary": m.get("summary") or "",
-                            "seed_source": seed_title,
-                            "lanes": {lane},
-                            "prelim_ratings": parse_plex_ratings(m),
-                        }
-
-            if not raw_new:
-                return 0
-
-            # Enrich up to 75 fresh candidates in this wave
-            top_new = dict(list(raw_new.items())[:75])
-            enriched = await self._enrich_candidates_batch(client, top_new)
+        plex_enriched, multi_items = await asyncio.gather(
+            _fetch_plex_wave(),
+            multi_repo_task,
+            return_exceptions=True,
+        )
+        combined = merge_catalog_items(
+            [
+                plex_enriched if isinstance(plex_enriched, list) else [],
+                multi_items if isinstance(multi_items, list) else [],
+            ]
+        )
 
         new_scored: list[dict[str, Any]] = []
-        for item in enriched:
-            rk = item.get("rating_key")
-            if not rk or rk in self._explore_seen_keys:
+        for item in combined:
+            dedup_key = str(item.get("imdb_id") or item.get("rating_key") or _norm_title(item.get("title", "")))
+            rk = str(item.get("rating_key") or dedup_key)
+            if not dedup_key or dedup_key in self._explore_seen_keys or rk in self._explore_seen_keys:
+                continue
+            if rk in owned_guids or _norm_title(str(item.get("title") or "")) in owned_titles:
                 continue
             entry = self._score_and_annotate(
                 item=item,
@@ -1224,7 +1288,17 @@ class HomeDiscoverService:
                 current_year=current_year,
                 is_recent_lane=False,
             )
+            if entry is None:
+                # Keep broader multi-repo catalog titles (e.g. IMDb >= 6.0) so deep browsing never dries up
+                imdb_val = float((item.get("ratings") or {}).get("imdb") or 0)
+                if imdb_val >= 6.0 or (item.get("ratings") or {}).get("rt_critic", 0) >= 65:
+                    entry = {
+                        **item,
+                        "reason": "Catálogo Global",
+                        "match_score": round(min(100.0, imdb_val * 8.5), 1) if imdb_val else 60.0,
+                    }
             if entry is not None:
+                self._explore_seen_keys.add(dedup_key)
                 self._explore_seen_keys.add(rk)
                 new_scored.append(entry)
 
@@ -1965,189 +2039,215 @@ class HomeDiscoverService:
         cleaned_titles: Optional[set[str]] = None,
     ) -> dict[str, Any]:
         """
-        Unified search combining:
+        Unified multi-repository search combining:
         1) User's local Plex library (downloaded & watched movies/shows with exact watch status & folder path)
-        2) Global Plex Discover catalog (movies & shows with IMDb, Rotten Tomatoes, posters, synopsis & IMDb ID)
+        2) Global Plex Discover catalog (when Plex token is configured)
+        3) Multi-repository global catalog: JustWatch (PT-BR + IMDb/RT), Cinemeta (IMDb/TMDB/TVDB),
+           IMDb Public Suggestion API (millions of titles), and TVMaze (exhaustive series)
         """
         q = (query or "").strip()
         if not q:
-            return {"query": "", "local_items": [], "discover_items": []}
-        if not plex_cfg.token.strip():
-            raise ValueError("Configure o Plex na aba Configurações para pesquisar.")
+            return {
+                "query": "",
+                "local_items": [],
+                "discover_items": [],
+                "in_plex": [],
+                "results": [],
+            }
 
+        has_token = bool(plex_cfg.token.strip())
         base_url = plex_cfg.url.rstrip("/")
-        headers = self._headers(plex_cfg.token)
+        headers = self._headers(plex_cfg.token) if has_token else {}
         cleaned_norm = cleaned_titles or set()
 
-        async with httpx.AsyncClient(timeout=18.0, headers=headers, follow_redirects=True) as client:
-            local_task = client.get(
-                f"{base_url}/hubs/search",
-                params={"query": q, "limit": 25},
-            )
-            discover_task = client.get(
-                f"{_DISCOVER_BASE}/library/search",
-                params={
-                    "query": q,
-                    "searchTypes": "movies,tv",
-                    "searchProviders": "discover",
-                    "limit": 24,
-                },
-            )
-            local_resp, disc_resp = await asyncio.gather(
-                local_task, discover_task, return_exceptions=True
-            )
+        local_items: list[dict[str, Any]] = []
+        owned_guids: set[str] = set()
+        owned_titles: set[str] = set()
+        enriched_disc: list[dict[str, Any]] = []
 
-            # 1. Parse local Plex results (movies & shows already downloaded)
-            local_items: list[dict[str, Any]] = []
-            owned_guids: set[str] = set()
-            owned_titles: set[str] = set()
+        async def _search_plex_sources() -> None:
+            nonlocal enriched_disc
+            if not has_token:
+                return
+            async with httpx.AsyncClient(
+                timeout=14.0,
+                headers=headers,
+                verify=not is_local_https_url(base_url),
+                follow_redirects=True,
+            ) as client:
+                local_task = client.get(
+                    f"{base_url}/hubs/search",
+                    params={"query": q, "limit": 25},
+                )
+                discover_task = client.get(
+                    f"{_DISCOVER_BASE}/library/search",
+                    params={
+                        "query": q,
+                        "searchTypes": "movies,tv",
+                        "searchProviders": "discover",
+                        "limit": 24,
+                    },
+                )
+                local_resp, disc_resp = await asyncio.gather(
+                    local_task, discover_task, return_exceptions=True
+                )
 
-            if isinstance(local_resp, httpx.Response) and local_resp.status_code == 200:
-                hubs = local_resp.json().get("MediaContainer", {}).get("Hub", []) or []
-                for hb in hubs:
-                    if hb.get("type") not in ("movie", "show"):
-                        continue
-                    for m in hb.get("Metadata", []) or []:
-                        mtype = m.get("type")
-                        if mtype not in ("movie", "show"):
+                # 1. Parse local Plex results (movies & shows already downloaded)
+                if isinstance(local_resp, httpx.Response) and local_resp.status_code == 200:
+                    hubs = local_resp.json().get("MediaContainer", {}).get("Hub", []) or []
+                    for hb in hubs:
+                        if hb.get("type") not in ("movie", "show"):
                             continue
-                        title = str(m.get("title") or "").strip()
-                        if not title:
-                            continue
-                        # Filter out Plex cast/description false positives (e.g. BoJack matching 'Dune')
-                        q_norm = _norm_title(q)
-                        orig_t = str(m.get("originalTitle") or "")
-                        if q_norm and (q_norm not in _norm_title(title) and q_norm not in _norm_title(orig_t)):
-                            # Still allow multi-word partial match if all query words appear in title/originalTitle
-                            q_words = [w for w in re.sub(r"[^a-z0-9\s]", " ", q.lower()).split() if len(w) >= 2]
-                            combined_t = f"{title} {orig_t}".lower()
-                            if not q_words or not all(w in combined_t for w in q_words):
+                        for m in hb.get("Metadata", []) or []:
+                            mtype = m.get("type")
+                            if mtype not in ("movie", "show"):
                                 continue
-                        gid = _extract_plex_guid_id(m.get("guid"))
-                        if gid:
-                            owned_guids.add(gid)
-                        owned_titles.add(_norm_title(title))
-                        if m.get("originalTitle"):
-                            owned_titles.add(_norm_title(str(m.get("originalTitle"))))
+                            title = str(m.get("title") or "").strip()
+                            if not title:
+                                continue
+                            q_norm = _norm_title(q)
+                            orig_t = str(m.get("originalTitle") or "")
+                            if q_norm and (q_norm not in _norm_title(title) and q_norm not in _norm_title(orig_t)):
+                                q_words = [w for w in re.sub(r"[^a-z0-9\s]", " ", q.lower()).split() if len(w) >= 2]
+                                combined_t = f"{title} {orig_t}".lower()
+                                if not q_words or not all(w in combined_t for w in q_words):
+                                    continue
+                            gid = _extract_plex_guid_id(m.get("guid"))
+                            if gid:
+                                owned_guids.add(gid)
+                            owned_titles.add(_norm_title(title))
+                            if m.get("originalTitle"):
+                                owned_titles.add(_norm_title(str(m.get("originalTitle"))))
 
-                        thumb = m.get("thumb")
-                        view_count = int(m.get("viewCount") or 0)
-                        view_offset = int(m.get("viewOffset") or 0)
-                        leaf_count = int(m.get("leafCount") or 0)
-                        viewed_leaf = int(m.get("viewedLeafCount") or 0)
+                            thumb = m.get("thumb")
+                            view_count = int(m.get("viewCount") or 0)
+                            view_offset = int(m.get("viewOffset") or 0)
+                            leaf_count = int(m.get("leafCount") or 0)
+                            viewed_leaf = int(m.get("viewedLeafCount") or 0)
 
-                        # Determine clear watch status badge
-                        file_path: Optional[str] = None
-                        if mtype == "movie":
-                            for media in m.get("Media", []) or []:
-                                for part in media.get("Part", []) or []:
-                                    if part.get("file"):
-                                        file_path = part["file"]
+                            file_path: Optional[str] = None
+                            if mtype == "movie":
+                                for media in m.get("Media", []) or []:
+                                    for part in media.get("Part", []) or []:
+                                        if part.get("file"):
+                                            file_path = part["file"]
+                                            break
+                                    if file_path:
                                         break
-                                if file_path:
-                                    break
-                            if view_offset > 0:
-                                badge = "Assistindo"
-                                status_label = "No seu Plex · Assistindo"
-                                dur = float(m.get("duration") or 0)
-                                progress_pct = round((view_offset / dur) * 100.0, 0) if dur > 0 else 0
-                            elif view_count > 0:
-                                badge = "Assistido"
-                                status_label = "No seu Plex · Já assistido"
-                                progress_pct = 100
+                                if view_offset > 0:
+                                    badge = "Assistindo"
+                                    status_label = "No seu Plex · Assistindo"
+                                    dur = float(m.get("duration") or 0)
+                                    progress_pct = round((view_offset / dur) * 100.0, 0) if dur > 0 else 0
+                                elif view_count > 0:
+                                    badge = "Assistido"
+                                    status_label = "No seu Plex · Já assistido"
+                                    progress_pct = 100
+                                else:
+                                    badge = "No Plex"
+                                    status_label = "Baixado no seu Plex"
+                                    progress_pct = 0
                             else:
-                                badge = "No Plex"
-                                status_label = "Baixado no seu Plex"
-                                progress_pct = 0
-                        else:
-                            if viewed_leaf >= leaf_count and leaf_count > 0:
-                                badge = "Assistido"
-                                status_label = f"No seu Plex · {viewed_leaf}/{leaf_count} eps assistidos"
-                                progress_pct = 100
-                            elif viewed_leaf > 0:
-                                badge = "Assistindo"
-                                status_label = f"No seu Plex · {viewed_leaf}/{leaf_count} eps assistidos"
-                                progress_pct = round((viewed_leaf / max(1, leaf_count)) * 100.0, 0)
-                            else:
-                                badge = "No Plex"
-                                status_label = f"Baixado no seu Plex · {leaf_count} ep(s)"
-                                progress_pct = 0
+                                if viewed_leaf >= leaf_count and leaf_count > 0:
+                                    badge = "Assistido"
+                                    status_label = f"No seu Plex · {viewed_leaf}/{leaf_count} eps assistidos"
+                                    progress_pct = 100
+                                elif viewed_leaf > 0:
+                                    badge = "Assistindo"
+                                    status_label = f"No seu Plex · {viewed_leaf}/{leaf_count} eps assistidos"
+                                    progress_pct = round((viewed_leaf / max(1, leaf_count)) * 100.0, 0)
+                                else:
+                                    badge = "No Plex"
+                                    status_label = f"Baixado no seu Plex · {leaf_count} ep(s)"
+                                    progress_pct = 0
 
-                        genres = [str(g.get("tag")) for g in (m.get("Genre", []) or []) if g.get("tag")][:4]
-                        local_items.append(
-                            {
-                                "rating_key": str(m.get("ratingKey") or ""),
-                                "guid_id": gid,
+                            genres = [str(g.get("tag")) for g in (m.get("Genre", []) or []) if g.get("tag")][:4]
+                            local_items.append(
+                                {
+                                    "rating_key": str(m.get("ratingKey") or ""),
+                                    "guid_id": gid,
+                                    "title": title,
+                                    "original_title": m.get("originalTitle"),
+                                    "year": m.get("year"),
+                                    "media_type": mtype,
+                                    "badge": badge,
+                                    "status_label": status_label,
+                                    "watched": badge == "Assistido",
+                                    "watching": badge == "Assistindo",
+                                    "in_library": True,
+                                    "in_plex": True,
+                                    "progress_pct": progress_pct,
+                                    "file_path": file_path,
+                                    "poster_url": f"/api/plex/image?path={urllib.parse.quote(thumb)}" if thumb else None,
+                                    "ratings": parse_plex_ratings(m),
+                                    "genres": genres,
+                                    "summary": m.get("summary") or "",
+                                }
+                            )
+
+                # 2. Parse global Plex Discover results & enrich with exact IMDb + Rotten Tomatoes ratings
+                raw_disc: dict[str, dict[str, Any]] = {}
+                if isinstance(disc_resp, httpx.Response) and disc_resp.status_code == 200:
+                    groups = disc_resp.json().get("MediaContainer", {}).get("SearchResults", []) or []
+                    for grp in groups:
+                        for sr in grp.get("SearchResult", []) or []:
+                            m = sr.get("Metadata")
+                            if not isinstance(m, dict):
+                                continue
+                            mtype = m.get("type")
+                            if mtype not in ("movie", "show"):
+                                continue
+                            rk = str(m.get("ratingKey") or "").strip()
+                            title = str(m.get("title") or "").strip()
+                            if not rk or not title or rk in raw_disc:
+                                continue
+                            raw_disc[rk] = {
+                                "rating_key": rk,
                                 "title": title,
-                                "original_title": m.get("originalTitle"),
-                                "year": m.get("year"),
+                                "year": int(m["year"]) if m.get("year") else None,
                                 "media_type": mtype,
-                                "badge": badge,
-                                "status_label": status_label,
-                                "watched": badge == "Assistido",
-                                "watching": badge == "Assistindo",
-                                "in_library": True,
-                                "in_plex": True,
-                                "progress_pct": progress_pct,
-                                "file_path": file_path,
-                                "poster_url": f"/api/plex/image?path={urllib.parse.quote(thumb)}" if thumb else None,
-                                "ratings": parse_plex_ratings(m),
-                                "genres": genres,
+                                "poster_url": m.get("thumb"),
+                                "art_url": m.get("art"),
                                 "summary": m.get("summary") or "",
+                                "seed_source": None,
                             }
-                        )
 
-            # 2. Parse global Discover results & enrich with exact IMDb + Rotten Tomatoes ratings
-            raw_disc: dict[str, dict[str, Any]] = {}
-            if isinstance(disc_resp, httpx.Response) and disc_resp.status_code == 200:
-                groups = disc_resp.json().get("MediaContainer", {}).get("SearchResults", []) or []
-                for grp in groups:
-                    for sr in grp.get("SearchResult", []) or []:
-                        m = sr.get("Metadata")
-                        if not isinstance(m, dict):
-                            continue
-                        mtype = m.get("type")
-                        if mtype not in ("movie", "show"):
-                            continue
-                        rk = str(m.get("ratingKey") or "").strip()
-                        title = str(m.get("title") or "").strip()
-                        if not rk or not title or rk in raw_disc:
-                            continue
-                        # Skip if already present in local_items above
-                        if rk in owned_guids or _norm_title(title) in owned_titles:
-                            continue
-                        raw_disc[rk] = {
-                            "rating_key": rk,
-                            "title": title,
-                            "year": int(m["year"]) if m.get("year") else None,
-                            "media_type": mtype,
-                            "poster_url": m.get("thumb"),
-                            "art_url": m.get("art"),
-                            "summary": m.get("summary") or "",
-                            "seed_source": None,
-                        }
+                if raw_disc:
+                    enriched_disc = await self._enrich_candidates_batch(client, raw_disc)
+                    order_idx = {rk: idx for idx, rk in enumerate(raw_disc.keys())}
+                    enriched_disc.sort(key=lambda x: order_idx.get(x["rating_key"], 999))
 
-            enriched_disc = await self._enrich_candidates_batch(client, raw_disc) if raw_disc else []
+        _, multi_repo_items = await asyncio.gather(
+            _search_plex_sources(),
+            self._catalog.search_all(q, limit=40),
+            return_exceptions=True,
+        )
+        multi_list = multi_repo_items if isinstance(multi_repo_items, list) else []
 
-            # Preserve Discover relevance order while attaching previously-watched history hint
-            order_idx = {rk: idx for idx, rk in enumerate(raw_disc.keys())}
-            enriched_disc.sort(key=lambda x: order_idx.get(x["rating_key"], 999))
+        # Merge Plex Discover + JustWatch + Cinemeta + IMDb + TVMaze into one deduplicated ranked list
+        merged_global = merge_catalog_items([enriched_disc, multi_list], query=q, limit=40)
 
-            discover_items: list[dict[str, Any]] = []
-            for item in enriched_disc:
-                nt = _norm_title(item["title"])
-                prev_watched = nt in cleaned_norm
-                item["in_library"] = False
-                item["in_plex"] = False
-                item["previously_watched"] = prev_watched
-                if prev_watched:
-                    item["reason"] = "Você já assistiu e removeu do disco anteriormente"
-                discover_items.append(item)
+        discover_items: list[dict[str, Any]] = []
+        for item in merged_global:
+            rk = str(item.get("rating_key") or "")
+            t1 = _norm_title(str(item.get("title") or ""))
+            t2 = _norm_title(str(item.get("original_title") or ""))
+            if (rk and rk in owned_guids) or (t1 and t1 in owned_titles) or (t2 and t2 in owned_titles):
+                continue
+            prev_watched = (t1 in cleaned_norm) or (bool(t2) and t2 in cleaned_norm)
+            item["in_library"] = False
+            item["in_plex"] = False
+            item["previously_watched"] = prev_watched
+            if prev_watched:
+                item["reason"] = "Você já assistiu e removeu do disco anteriormente"
+            discover_items.append(item)
 
         return {
             "query": q,
             "local_items": local_items,
             "discover_items": discover_items,
+            "in_plex": local_items,
+            "results": discover_items,
         }
 
     async def _resolve_discover_rating_key(
@@ -2265,20 +2365,36 @@ class HomeDiscoverService:
         if cached and (time.time() - cached[0]) < 1800:
             return cached[1]
 
-        headers = self._headers(plex_cfg.token)
+        has_token = bool(plex_cfg.token.strip())
+        headers = self._headers(plex_cfg.token) if has_token else {}
         async with httpx.AsyncClient(timeout=18.0, headers=headers, follow_redirects=True) as client:
-            disc_rk = await self._resolve_discover_rating_key(
-                client=client,
-                plex_cfg=plex_cfg,
-                title=title,
-                media_type=media_type,
-                year=year,
-                rating_key=rating_key,
-                guid_id=guid_id,
-                original_title=original_title,
-                imdb_id=imdb_id,
+            disc_rk = (
+                await self._resolve_discover_rating_key(
+                    client=client,
+                    plex_cfg=plex_cfg,
+                    title=title,
+                    media_type=media_type,
+                    year=year,
+                    rating_key=rating_key,
+                    guid_id=guid_id,
+                    original_title=original_title,
+                    imdb_id=imdb_id,
+                )
+                if has_token
+                else None
             )
             if not disc_rk:
+                fallback = await self._catalog.get_fallback_details(
+                    title=title,
+                    media_type=media_type,
+                    year=year,
+                    imdb_id=imdb_id,
+                    original_title=original_title,
+                )
+                if fallback:
+                    clean_fb = {k: v for k, v in fallback.items() if not k.startswith("_")}
+                    self._details_cache[cache_key] = (time.time(), clean_fb)
+                    return clean_fb
                 return {
                     "rating_key": rating_key,
                     "title": title,
@@ -2573,6 +2689,14 @@ class HomeDiscoverService:
         show_title: str = "",
         season_number: int = 1,
     ) -> list[dict[str, Any]]:
+        if season_key.startswith("cm:"):
+            parts = season_key.split(":")
+            imdb_id = parts[1] if len(parts) >= 2 else ""
+            if imdb_id:
+                return await self._catalog.get_cinemeta_season_episodes(imdb_id, season_number)
+            return []
+        if not plex_cfg.token.strip():
+            return []
         headers = self._headers(plex_cfg.token)
         async with httpx.AsyncClient(timeout=15.0, headers=headers, follow_redirects=True) as client:
             return await self._fetch_season_episodes_with_client(

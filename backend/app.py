@@ -9,10 +9,10 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
-from typing import Optional
+from typing import Literal, Optional
 import urllib.parse
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 import httpx
@@ -22,6 +22,7 @@ from backend.autodetect import autodetect_and_apply
 from backend.config import AppConfig, ConfigStore, apply_quality_preset, infer_quality_preset
 from backend.database import Database
 from backend.discover_client import HomeDiscoverService
+from backend.image_optimizer import ImageOptimizerCache, choose_output_format, is_allowed_remote_image_url
 from backend.models import EpisodeNeed, TorrentCandidate
 from backend.orchestrator import CuratorOrchestrator, VpnRequiredError
 from backend.plex_client import PlexClient
@@ -63,6 +64,7 @@ db = Database()
 orchestrator = CuratorOrchestrator(config_store, db)
 home_service = HomeDiscoverService()
 plex_oauth = PlexOAuthClient()
+image_optimizer = ImageOptimizerCache()
 updater = AutoUpdater()
 _cached_library_roots: list[Path] = []
 
@@ -252,6 +254,7 @@ async def lifespan(_: FastAPI):
             except asyncio.CancelledError:
                 pass
         orchestrator.embedded_engine.shutdown()
+        await image_optimizer.close()
 
 
 _SESSION_CSRF_TOKEN = secrets.token_urlsafe(32)
@@ -1155,11 +1158,6 @@ async def get_explore_recommendations(
     page_size: int = Query(24, ge=12, le=48),
 ):
     cfg = config_store.get()
-    if not cfg.plex.token.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Configure o Plex na aba Ajustes para carregar recomendações.",
-        )
     try:
         return await home_service.get_explore_page(
             cfg.plex,
@@ -1186,8 +1184,6 @@ async def get_rich_details(
     imdb_id: Optional[str] = None,
 ):
     cfg = config_store.get()
-    if not cfg.plex.token.strip():
-        raise HTTPException(status_code=400, detail="Configure o Plex nos Ajustes.")
     try:
         return await home_service.get_rich_item_details(
             plex_cfg=cfg.plex,
@@ -1210,8 +1206,6 @@ async def get_details_season_episodes(
     season_number: int = Query(1, ge=0),
 ):
     cfg = config_store.get()
-    if not cfg.plex.token.strip():
-        raise HTTPException(status_code=400, detail="Configure o Plex nos Ajustes.")
     try:
         episodes = await home_service.get_season_episodes(
             plex_cfg=cfg.plex,
@@ -1227,11 +1221,6 @@ async def get_details_season_episodes(
 @app.get("/api/search")
 async def unified_search(q: str = Query(..., min_length=1)):
     cfg = config_store.get()
-    if not cfg.plex.token.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Configure o Plex na aba Configurações para pesquisar.",
-        )
     try:
         # Collect titles the user previously watched & deleted via cleanup queue
         import re as _re
@@ -1261,9 +1250,11 @@ _ALLOWED_PLEX_IMAGE_PREFIXES = ("/library/metadata/", "/library/sections/", "/ph
 
 @app.get("/api/plex/image")
 async def proxy_plex_image(
+    request: Request,
     path: str = Query(..., min_length=1),
-    w: int = Query(360, ge=120, le=1280),
-    h: int = Query(540, ge=120, le=1280),
+    w: int = Query(360, ge=64, le=1920),
+    h: int = Query(540, ge=64, le=1920),
+    fit: Literal["contain", "cover"] = Query("contain"),
 ):
     if (
         not path.startswith(_ALLOWED_PLEX_IMAGE_PREFIXES)
@@ -1277,38 +1268,94 @@ async def proxy_plex_image(
     if not cfg.plex.token.strip():
         raise HTTPException(status_code=400, detail="Plex não configurado.")
 
-    url = f"{cfg.plex.url.rstrip('/')}/photo/:/transcode"
-    params = {
-        "width": str(w),
-        "height": str(h),
-        "minSize": "1",
-        "upscale": "1",
-        "url": path,
-        "X-Plex-Token": cfg.plex.token.strip(),
-    }
+    fmt = choose_output_format(request.headers.get("accept"))
     try:
-        async with httpx.AsyncClient(timeout=12.0, verify=not is_local_https_url(cfg.plex.url)) as client:
-            r = await client.get(url, params=params)
-            if r.status_code != 200:
-                r = await client.get(
-                    f"{cfg.plex.url.rstrip('/')}{path}",
-                    headers={"X-Plex-Token": cfg.plex.token.strip()},
-                )
-            r.raise_for_status()
-            raw_ct = (r.headers.get("content-type") or "image/jpeg").split(";", 1)[0].strip().lower()
-            if raw_ct not in _ALLOWED_IMAGE_MIMES:
-                raise HTTPException(status_code=415, detail="Tipo de imagem não suportado.")
-            if len(r.content) > _MAX_IMAGE_BYTES:
-                raise HTTPException(status_code=413, detail="Imagem excede o limite permitido.")
+        content, media_type, etag = await image_optimizer.get_or_fetch_plex(
+            plex_url=cfg.plex.url,
+            token=cfg.plex.token.strip(),
+            path=path,
+            width=w,
+            height=h,
+            fit=fit,
+            fmt=fmt,
+            verify_ssl=not is_local_https_url(cfg.plex.url),
+        )
+        if request.headers.get("if-none-match") == etag:
             return Response(
-                content=r.content,
-                media_type=raw_ct,
-                headers={"Cache-Control": "public, max-age=86400"},
+                status_code=304,
+                headers={
+                    "ETag": etag,
+                    "Cache-Control": "public, max-age=604800, immutable",
+                    "Vary": "Accept",
+                },
             )
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={
+                "ETag": etag,
+                "Cache-Control": "public, max-age=604800, immutable",
+                "Vary": "Accept",
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=415, detail=str(exc))
+    except OverflowError as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
     except HTTPException:
         raise
     except Exception:
         raise HTTPException(status_code=404, detail="Pôster indisponível.")
+
+
+@app.get("/api/image/proxy")
+async def proxy_optimized_image(
+    request: Request,
+    url: str = Query(..., min_length=8, max_length=2048),
+    w: int = Query(360, ge=64, le=1920),
+    h: int = Query(540, ge=64, le=1920),
+    fit: Literal["contain", "cover"] = Query("contain"),
+):
+    if not is_allowed_remote_image_url(url):
+        raise HTTPException(status_code=400, detail="Origem de imagem não permitida.")
+
+    fmt = choose_output_format(request.headers.get("accept"))
+    try:
+        content, media_type, etag = await image_optimizer.get_or_fetch_remote(
+            url,
+            width=w,
+            height=h,
+            fit=fit,
+            fmt=fmt,
+        )
+        if request.headers.get("if-none-match") == etag:
+            return Response(
+                status_code=304,
+                headers={
+                    "ETag": etag,
+                    "Cache-Control": "public, max-age=604800, immutable",
+                    "Vary": "Accept",
+                },
+            )
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={
+                "ETag": etag,
+                "Cache-Control": "public, max-age=604800, immutable",
+                "Vary": "Accept",
+            },
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=415, detail=str(exc))
+    except OverflowError as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=404, detail="Imagem indisponível.")
 
 
 # --- Home Download Launcher, Top-3 Picker, Smart Buffer & 2-Day Cleanup ---

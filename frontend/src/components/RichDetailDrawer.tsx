@@ -195,8 +195,11 @@ export function RichDetailDrawer({
   const similar = details?.similar ?? [];
   const seasons = details?.seasons ?? [];
   const durationMin = details?.duration_minutes ?? details?.duration_min ?? null;
-  const backdrop = resolveImageUrl(details?.art_url ?? rendered.art_url);
-  const poster = resolveImageUrl(details?.poster_url ?? rendered.poster_url ?? rendered.thumb);
+  const backdrop = resolveImageUrl(details?.art_url ?? rendered.art_url, 'backdrop_hero');
+  const poster = resolveImageUrl(
+    details?.poster_url ?? rendered.poster_url ?? rendered.thumb,
+    'poster_card',
+  );
 
   const imdb = details?.ratings?.imdb ?? rendered.ratings?.imdb ?? rendered.imdb_rating;
   const rtCritic = details?.ratings?.rt_critic ?? rendered.ratings?.rt_critic ?? rendered.rt_critic;
@@ -437,6 +440,8 @@ export function RichDetailDrawer({
             <img
               src={backdrop}
               alt=""
+              decoding="async"
+              fetchPriority="high"
               className="absolute inset-0 h-full w-full object-cover object-top opacity-65"
             />
           )}
@@ -454,7 +459,12 @@ export function RichDetailDrawer({
               <div className="flex w-36 shrink-0 flex-col gap-3 sm:w-44">
                 <div className="aspect-[2/3] w-full overflow-hidden rounded-xl border border-white/15 bg-[#12121D] shadow-2xl">
                   {poster ? (
-                    <img src={poster} alt={title} className="h-full w-full object-cover" />
+                    <img
+                      src={poster}
+                      alt={title}
+                      decoding="async"
+                      className="h-full w-full object-cover"
+                    />
                   ) : (
                     <div className="flex h-full w-full items-center justify-center p-3 text-center font-display text-base font-bold text-white/85">
                       {title}
@@ -766,7 +776,7 @@ export function RichDetailDrawer({
                 style={{ scrollbarWidth: 'none' }}
               >
                 {episodes.map((ep, epIdx) => {
-                  const thumb = resolveImageUrl(ep.thumb_url ?? ep.thumb);
+                  const thumb = resolveImageUrl(ep.thumb_url ?? ep.thumb, 'episode');
                   return (
                     <article
                       key={`${ep.season_number}-${ep.episode_number}-${epIdx}`}
@@ -778,6 +788,7 @@ export function RichDetailDrawer({
                             src={thumb}
                             alt={ep.title}
                             loading="lazy"
+                            decoding="async"
                             className="h-full w-full object-cover"
                           />
                         ) : (
@@ -827,7 +838,7 @@ export function RichDetailDrawer({
               style={{ scrollbarWidth: 'none' }}
             >
               {people.map((person, idx) => {
-                const avatar = resolveImageUrl(person.thumb);
+                const avatar = resolveImageUrl(person.thumb, 'avatar');
                 return (
                   <div
                     key={`${person.name}-${idx}`}
@@ -839,6 +850,7 @@ export function RichDetailDrawer({
                           src={avatar}
                           alt={person.name}
                           loading="lazy"
+                          decoding="async"
                           className="h-full w-full object-cover"
                         />
                       ) : (

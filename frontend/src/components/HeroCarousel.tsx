@@ -26,7 +26,7 @@ export function HeroCarousel({ slides, onSelect }: HeroCarouselProps) {
 
   if (!current) return null;
 
-  const backdropSrc = resolveImageUrl(current.art_url ?? current.poster_url);
+  const backdropSrc = resolveImageUrl(current.art_url ?? current.poster_url, 'backdrop_hero');
   const imdb = current.ratings?.imdb ?? current.imdb_rating;
   const rt = current.ratings?.rt_critic ?? current.rt_critic;
   const owned = Boolean(current.in_library || current.in_plex);
@@ -44,6 +44,8 @@ export function HeroCarousel({ slides, onSelect }: HeroCarouselProps) {
             key={backdropSrc}
             src={backdropSrc}
             alt=""
+            decoding="async"
+            fetchPriority="high"
             className="absolute inset-0 h-full w-full object-cover object-center opacity-70"
           />
         )}
