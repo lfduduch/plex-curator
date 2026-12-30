@@ -2138,6 +2138,141 @@ class CuratorOrchestrator:
         await self.apply_active_download_priorities()
         return job
 
+    async def restart_job(self, job_id: str, allow_without_vpn: bool = False) -> DownloadJob:
+        """Restart a cancelled or failed download job (reusing its magnet or re-searching if needed)."""
+        job = self.db.get_job(job_id)
+        if not job:
+            raise ValueError("Download não encontrado.")
+        if job.status not in ("cancelled", "failed"):
+            raise ValueError("Apenas downloads cancelados ou com erro podem ser reiniciados.")
+
+        vpn = self._assert_vpn_ready(allow_without_vpn=allow_without_vpn)
+        cfg = self.config_store.get()
+
+        if not self.disks:
+            try:
+                await self.refresh_disks()
+            except Exception:
+                pass
+
+        # Resolve a valid allowed local disk (prefer the original library_path if still allowed)
+        target_disk = next(
+            (
+                d
+                for d in self.disks
+                if d.is_local_allowed and Path(d.library_path).resolve() == Path(job.library_path).resolve()
+            ),
+            None,
+        )
+        if target_disk is None:
+            sec_disks = [
+                d
+                for d in self.disks
+                if d.is_local_allowed and d.library_section_id == str(job.library_section_id)
+            ]
+            pool = sec_disks if sec_disks else [d for d in self.disks if d.is_local_allowed]
+            target_disk = pool[0] if pool else None
+
+        if target_disk is None:
+            raise ValueError("Nenhum disco local permitido disponível para reiniciar este download.")
+
+        staging_dir = Path(target_disk.library_path) / cfg.qbittorrent.staging_folder_name
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        engine = await self.resolve_download_engine()
+        tag = f"plex-curator-{job.id}"
+
+        if job.magnet_url or job.download_url:
+            if engine == "embedded":
+                effective_require_vpn = bool(cfg.qbittorrent.require_vpn and not allow_without_vpn)
+                self.embedded_engine.apply_vpn_binding(
+                    vpn_ipv4=vpn.get("active_ipv4"),
+                    require_vpn=effective_require_vpn,
+                )
+                add_kwargs: dict[str, Any] = {
+                    "magnet_url": job.magnet_url,
+                    "info_hash": None,
+                    "title": job.torrent_title,
+                    "save_path": str(staging_dir),
+                    "media_type": job.media_type,
+                    "season": job.season if job.media_type == "show" else None,
+                    "episode": job.episode if job.media_type == "show" else None,
+                    "video_only_filter": cfg.qbittorrent.video_only_filter,
+                    "metadata_wait_seconds": 1.5,
+                }
+                if getattr(self.embedded_engine, "engine_backend", "") == "libtorrent":
+                    add_kwargs["vpn_ipv4"] = vpn.get("active_ipv4")
+                    add_kwargs["require_vpn"] = effective_require_vpn
+                add_res = await self.embedded_engine.add_magnet_video_only(**add_kwargs)
+                torrent_ref = add_res.get("gid")
+            else:
+                qb = QBittorrentClient(cfg.qbittorrent)
+                add_res = await qb.add_torrent(
+                    save_path=str(staging_dir),
+                    tag=tag,
+                    title=job.torrent_title,
+                    magnet_url=job.magnet_url,
+                    download_url=job.download_url,
+                    info_hash=None,
+                    media_type=job.media_type,
+                    season=job.season if job.media_type == "show" else None,
+                    episode=job.episode if job.media_type == "show" else None,
+                    indexer_cfg=cfg.indexer,
+                )
+                torrent_ref = add_res.get("torrent_hash")
+
+            files_filtered = bool(add_res.get("files_filtered", False))
+            job.engine = engine
+            job.library_path = target_disk.library_path
+            job.staging_path = str(staging_dir)
+            job.final_path = None
+            job.torrent_hash = torrent_ref
+            if add_res.get("magnet_url"):
+                job.magnet_url = add_res["magnet_url"]
+            job.files_filtered = files_filtered
+            job.selected_video_name = add_res.get("selected_video_name")
+            job.skipped_files_count = int(add_res.get("skipped_files_count") or 0)
+            job.status = "downloading" if files_filtered else "inspecting"
+            job.progress = 0.0
+            job.download_speed_mb_s = 0.0
+            job.eta_seconds = None
+            job.peers = 0
+            job.seeders = 0
+            job.error_message = None
+            job.vpn_bypass_allowed = allow_without_vpn
+            self.db.upsert_job(job)
+            await self.apply_active_download_priorities()
+            self.db.log("info", "download", f"Download reiniciado pelo usuário: {job.show_title}")
+            return job
+
+        # Fallback: re-search if original magnet/download_url was missing
+        need = EpisodeNeed(
+            media_type=job.media_type,
+            show_title=job.show_title,
+            show_year=job.show_year,
+            show_rating_key=f"restart-{job.id}",
+            library_section_id=job.library_section_id,
+            library_title="Biblioteca",
+            season=job.season,
+            episode=job.episode,
+            episode_title=job.episode_title,
+            runtime_minutes=120.0 if job.media_type == "movie" else 48.0,
+            need_type=job.need_type,
+        )
+        analysis = await self.analyze_need(need)
+        if not analysis.recommended:
+            raise ValueError(
+                analysis.error or "Nenhum torrent compatível encontrado para reiniciar este download."
+            )
+        new_job = await self.start_download(
+            need=need,
+            candidate=analysis.recommended,
+            disk=target_disk,
+            allow_without_vpn=allow_without_vpn,
+            download_priority=job.download_priority,
+        )
+        await self.apply_active_download_priorities()
+        return new_job
+
     async def get_job_alternatives(self, job_id: str) -> dict[str, Any]:
         """Return scored torrent alternatives for a download job so user can switch version in 1 click."""
         job = self.db.get_job(job_id)

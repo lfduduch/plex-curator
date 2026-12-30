@@ -3,12 +3,14 @@ import {
   ApiError,
   cancelDownload,
   getDownloads,
+  openFolder,
   pauseDownload,
+  restartDownload,
   resumeDownload,
   startHomeDownload,
 } from '../api/client';
 import type { DownloadJob, NextEpisodeOffer } from '../types/curator';
-import { CloseIcon, PauseIcon, PlayIcon } from './Icons';
+import { CloseIcon, FolderIcon, PauseIcon, PlayIcon, RefreshIcon } from './Icons';
 import { toast } from './Toast';
 
 export interface PendingDownloadNotice {
@@ -177,6 +179,7 @@ export function DownloadsDrawer({
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [loading, setLoading] = useState(false);
   const [queuingNext, setQueuingNext] = useState(false);
+  const [busyJobId, setBusyJobId] = useState<string | number | null>(null);
 
   async function refresh() {
     try {
@@ -253,34 +256,59 @@ export function DownloadsDrawer({
     }
   }
 
+  function resolveJobFolderPath(job: DownloadJob): string | null {
+    // Once completed, always point to the moved final Plex path; while downloading, point to staging
+    if (job.status === 'completed') {
+      return job.final_path || job.staging_path || job.library_path || null;
+    }
+    return job.staging_path || job.final_path || job.library_path || null;
+  }
+
+  async function handleOpenFolder(job: DownloadJob) {
+    const targetPath = resolveJobFolderPath(job);
+    if (!targetPath) return;
+    try {
+      await openFolder(targetPath);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Não foi possível abrir a pasta');
+    }
+  }
+
   async function handleAction(
     id: number | string,
-    action: 'pause' | 'resume' | 'cancel',
+    action: 'pause' | 'resume' | 'cancel' | 'restart',
     allowWithoutVpn = false,
   ) {
+    setBusyJobId(id);
     try {
       if (action === 'pause') await pauseDownload(id);
       else if (action === 'resume') await resumeDownload(id, allowWithoutVpn);
-      else await cancelDownload(id);
+      else if (action === 'restart') {
+        await restartDownload(id, allowWithoutVpn);
+        toast.success('Download reiniciado!');
+        onNextEpisodesQueued?.();
+      } else await cancelDownload(id);
       await refresh();
     } catch (err) {
       if (
-        action === 'resume' &&
+        (action === 'resume' || action === 'restart') &&
         err instanceof ApiError &&
         err.code === 'VPN_REQUIRED' &&
         !allowWithoutVpn
       ) {
         if (
           window.confirm(
-            'Nenhuma VPN ativa detectada. Deseja retomar este download mesmo sem VPN?',
+            `Nenhuma VPN ativa detectada. Deseja ${action === 'restart' ? 'reiniciar' : 'retomar'} este download mesmo sem VPN?`,
           )
         ) {
-          await handleAction(id, 'resume', true);
+          await handleAction(id, action, true);
           return;
         }
         return;
       }
       toast.error(err instanceof Error ? err.message : 'Erro na ação de download');
+    } finally {
+      setBusyJobId(null);
     }
   }
 
@@ -441,6 +469,9 @@ export function DownloadsDrawer({
                 const isActive = ['queued', 'inspecting', 'downloading', 'organizing'].includes(
                   job.status,
                 );
+                const canRestart = job.status === 'cancelled' || job.status === 'failed';
+                const folderPath = resolveJobFolderPath(job);
+                const isBusy = busyJobId === job.id;
                 const statusBadge = formatStatusBadge(job.status);
                 const prioBadge =
                   isActive || isPaused ? priorityBadgeInfo(job.download_priority) : null;
@@ -520,32 +551,62 @@ export function DownloadsDrawer({
                       </div>
                     )}
 
-                    {(isActive || isPaused) && (
-                      <div className="mt-3 flex items-center gap-2">
-                        {isPaused ? (
+                    {(isActive || isPaused || canRestart || folderPath) && (
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                        {(isActive || isPaused) &&
+                          (isPaused ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleAction(job.id, 'resume')}
+                              className="pressable focus-ring inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#F4F4F8] hover:border-white/20 disabled:opacity-50"
+                            >
+                              <PlayIcon className="h-3 w-3" /> Retomar
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleAction(job.id, 'pause')}
+                              className="pressable focus-ring inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#F4F4F8] hover:border-white/20 disabled:opacity-50"
+                            >
+                              <PauseIcon className="h-3 w-3" /> Pausar
+                            </button>
+                          ))}
+
+                        {canRestart && (
                           <button
                             type="button"
-                            onClick={() => void handleAction(job.id, 'resume')}
-                            className="pressable inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#F4F4F8]"
+                            disabled={isBusy}
+                            onClick={() => void handleAction(job.id, 'restart')}
+                            className="pressable focus-ring inline-flex items-center gap-1 rounded-md border border-[#7454FF]/50 bg-[#7454FF]/15 px-2.5 py-1 text-[11px] font-medium text-[#E4DEFF] hover:bg-[#7454FF]/25 disabled:opacity-50"
                           >
-                            <PlayIcon className="h-3 w-3" /> Retomar
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => void handleAction(job.id, 'pause')}
-                            className="pressable inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#F4F4F8]"
-                          >
-                            <PauseIcon className="h-3 w-3" /> Pausar
+                            <RefreshIcon className="h-3 w-3" />
+                            {isBusy ? 'Reiniciando...' : 'Reiniciar download'}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => void handleAction(job.id, 'cancel')}
-                          className="pressable rounded-md px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/10"
-                        >
-                          Cancelar
-                        </button>
+
+                        {folderPath && (
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenFolder(job)}
+                            title={folderPath}
+                            className="pressable focus-ring inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#D8DAE8] hover:border-white/25 hover:text-white"
+                          >
+                            <FolderIcon className="h-3 w-3" /> Abrir pasta
+                          </button>
+                        )}
+
+                        {(isActive || isPaused) && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleAction(job.id, 'cancel')}
+                            className="pressable focus-ring rounded-md px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/10 disabled:opacity-50"
+                          >
+                            Cancelar
+                          </button>
+                        )}
                       </div>
                     )}
                   </li>

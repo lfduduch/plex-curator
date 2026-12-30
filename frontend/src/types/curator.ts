@@ -311,6 +311,10 @@ export interface DownloadJob {
   size_gb?: number;
   resolution?: number;
   hdr_type?: string;
+  library_path?: string | null;
+  staging_path?: string | null;
+  final_path?: string | null;
+  selected_video_name?: string | null;
   error_message?: string | null;
   error?: string | null;
 }

@@ -359,3 +359,73 @@ def test_start_from_home_downloads_ep1_first_then_optional_ep2_ep3_with_prioriti
         assert latest[3]["queue_rank"] == 3 and latest[3]["download_limit_bps"] < latest[2]["download_limit_bps"]
 
     asyncio.run(_run())
+
+
+def test_restart_cancelled_and_failed_job_resets_state_and_requeues(tmp_path: Path):
+    cfg_store = ConfigStore(tmp_path / "config.json")
+    cfg = cfg_store.get()
+    cfg.qbittorrent.require_vpn = False
+    cfg_store.save(cfg)
+
+    db = Database(tmp_path / "test.db")
+    orch = CuratorOrchestrator(cfg_store, db)
+
+    lib_dir = tmp_path / "Filmes"
+    lib_dir.mkdir(parents=True)
+    fake_disk = DiskInfo(
+        library_section_id="1",
+        library_title="Filmes",
+        library_path=str(lib_dir),
+        drive_root="H:\\",
+        is_local_allowed=True,
+        total_gb=1000.0,
+        free_gb=500.0,
+    )
+    orch.disks = [fake_disk]
+
+    job = DownloadJob(
+        id="cancelled-1",
+        engine="embedded",
+        media_type="movie",
+        show_title="The Odyssey",
+        show_year=2026,
+        library_section_id="1",
+        library_path=str(lib_dir),
+        torrent_title="The.Odyssey.2026.2160p.HDR",
+        magnet_url="magnet:?xt=urn:btih:" + ("b" * 40),
+        staging_path=str(lib_dir / ".plex-curator-downloads"),
+        final_path=str(lib_dir / "The Odyssey (2026)" / "The Odyssey (2026).mkv"),
+        status="cancelled",
+        progress=35.0,
+        error_message="Cancelado pelo usuário",
+    )
+    db.upsert_job(job)
+
+    class FakeEmbedded:
+        engine_backend = "libtorrent"
+
+        def apply_vpn_binding(self, vpn_ipv4=None, require_vpn=True):
+            return None
+
+        async def add_magnet_video_only(self, **kwargs):
+            return {
+                "gid": "meta:newgid123",
+                "magnet_url": kwargs.get("magnet_url"),
+                "files_filtered": False,
+                "selected_video_name": None,
+                "skipped_files_count": 0,
+            }
+
+        async def apply_priority_allocations(self, allocs):
+            return None
+
+    orch.embedded_engine = FakeEmbedded()
+
+    restarted = asyncio.run(orch.restart_job("cancelled-1", allow_without_vpn=True))
+    assert restarted.id == "cancelled-1"
+    assert restarted.status == "inspecting"
+    assert restarted.progress == 0.0
+    assert restarted.error_message is None
+    assert restarted.final_path is None
+    assert restarted.torrent_hash == "meta:newgid123"
+    assert Path(restarted.staging_path).exists()

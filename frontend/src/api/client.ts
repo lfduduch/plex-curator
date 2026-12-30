@@ -201,6 +201,23 @@ export function cancelDownload(jobId: number | string): Promise<Record<string, u
   return fetchJson(`/api/downloads/${jobId}/cancel`, { method: 'POST' });
 }
 
+export function restartDownload(
+  jobId: number | string,
+  allowWithoutVpn = false,
+): Promise<DownloadJob> {
+  return fetchJson<DownloadJob>(`/api/downloads/${jobId}/restart`, {
+    method: 'POST',
+    body: JSON.stringify({ allow_without_vpn: allowWithoutVpn }),
+  });
+}
+
+export function openFolder(path: string): Promise<{ ok: boolean; opened: string }> {
+  return fetchJson('/api/system/open-folder', {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+  });
+}
+
 export function getDownloadOptions(payload: {
   title: string;
   year?: number | null;

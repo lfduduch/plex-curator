@@ -1970,7 +1970,8 @@ function renderDownloadsDrawer() {
           <div class="row gap-xs wrap" style="margin-top:10px;">
             ${canPause ? `<button type="button" class="btn btn-sm btn-secondary" data-pause-job="${esc(j.id)}">⏸ Pausar</button>` : ""}
             ${canResume ? `<button type="button" class="btn btn-sm btn-primary" data-resume-job="${esc(j.id)}">▶ Continuar</button>` : ""}
-            ${j.final_path || j.staging_path ? `<button type="button" class="btn btn-sm btn-secondary" data-open-path="${esc(j.final_path || j.staging_path)}">📂 Pasta</button>` : ""}
+            ${j.status === "cancelled" || j.status === "failed" ? `<button type="button" class="btn btn-sm btn-primary" data-restart-job="${esc(j.id)}">↻ Reiniciar download</button>` : ""}
+            ${(j.status === "completed" ? (j.final_path || j.staging_path || j.library_path) : (j.staging_path || j.final_path || j.library_path)) ? `<button type="button" class="btn btn-sm btn-secondary" data-open-path="${esc(j.status === "completed" ? (j.final_path || j.staging_path || j.library_path) : (j.staging_path || j.final_path || j.library_path))}">📂 Abrir pasta</button>` : ""}
             ${isActive || j.status === "failed" ? `<button type="button" class="btn btn-sm btn-secondary" data-switch-job="${esc(j.id)}">⇄ Trocar versão</button>` : ""}
             ${isActive ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-job="${esc(j.id)}">✕ Cancelar</button>` : ""}
           </div>
@@ -2651,6 +2652,38 @@ document.addEventListener("click", async (e) => {
     } catch (err) {
       toast(err.message, "err");
     }
+    return;
+  }
+
+  // 13b. Restart cancelled or failed download job
+  const restartBtn = e.target.closest("button[data-restart-job]");
+  if (restartBtn) {
+    const jobId = restartBtn.dataset.restartJob;
+    const runRestart = async (allowWithoutVpn = false) => {
+      restartBtn.disabled = true;
+      restartBtn.textContent = "⏳ Reiniciando...";
+      try {
+        await api(`/api/downloads/${encodeURIComponent(jobId)}/restart`, {
+          method: "POST",
+          body: JSON.stringify({ allow_without_vpn: allowWithoutVpn }),
+        });
+        toast("↻ Download reiniciado!");
+        await loadDownloads(true);
+        await loadStatus();
+      } catch (err) {
+        if (err.code === "VPN_REQUIRED" && !allowWithoutVpn) {
+          const ok = await askDownloadWithoutVpn(
+            "Nenhuma VPN ativa detectada. Deseja reiniciar este download mesmo assim sem VPN?"
+          );
+          if (ok) return runRestart(true);
+        } else {
+          toast(err.message, "err");
+        }
+        restartBtn.disabled = false;
+        restartBtn.textContent = "↻ Reiniciar download";
+      }
+    };
+    await runRestart(false);
     return;
   }
 

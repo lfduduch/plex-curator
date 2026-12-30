@@ -912,6 +912,17 @@ async def resume_download(job_id: str, req: ResumeJobRequest):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.post("/api/downloads/{job_id}/restart")
+async def restart_download(job_id: str, req: ResumeJobRequest):
+    try:
+        job = await orchestrator.restart_job(job_id, allow_without_vpn=req.allow_without_vpn)
+        return job.model_dump()
+    except VpnRequiredError as exc:
+        _raise_vpn_conflict(exc)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 class SwitchVersionRequest(BaseModel):
     candidate_id: str
     allow_without_vpn: bool = False
