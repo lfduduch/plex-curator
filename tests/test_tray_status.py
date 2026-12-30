@@ -159,3 +159,41 @@ def test_tray_icon_renders_distinct_images_per_state():
     assert dl_low.tobytes() != dl_high.tobytes()
     assert idle_img.tobytes() != vpn_img.tobytes()
     assert idle_img.tobytes() != err_img.tobytes()
+
+
+def test_desktop_relaunch_command_and_detached_spawn(monkeypatch):
+    import os
+    import subprocess
+    import desktop
+
+    cmd = desktop._build_relaunch_command("127.0.0.1", 8765, wait_pid=12345)
+    assert "--host" in cmd and "127.0.0.1" in cmd
+    assert "--port" in cmd and "8765" in cmd
+    assert "--minimized" in cmd
+    assert "--wait-restart" in cmd
+    assert "--wait-pid" in cmd and "12345" in cmd
+
+    calls: list[dict] = []
+
+    def fake_popen(c, **kwargs):
+        calls.append({"cmd": c, "kwargs": kwargs})
+        # Simulate Windows Job Object disallowing CREATE_BREAKAWAY_FROM_JOB on first attempt
+        if os.name == "nt" and len(calls) == 1 and (kwargs.get("creationflags", 0) & desktop._WIN_CREATE_BREAKAWAY_FROM_JOB):
+            raise PermissionError("Breakaway disallowed by job object")
+        return object()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    res = desktop._spawn_relaunch_process(cmd, cwd=".")
+    assert res is not None
+    assert len(calls) == (2 if os.name == "nt" else 1)
+    last_kw = calls[-1]["kwargs"]
+    assert last_kw["stdin"] is subprocess.DEVNULL
+    assert last_kw["stdout"] is subprocess.DEVNULL
+    assert last_kw["stderr"] is subprocess.DEVNULL
+    assert last_kw["close_fds"] is True
+    if os.name == "nt":
+        flags = last_kw["creationflags"]
+        assert flags & subprocess.DETACHED_PROCESS
+        assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+        # DETACHED_PROCESS and CREATE_NO_WINDOW must never be combined on Win32
+        assert not (flags & subprocess.CREATE_NO_WINDOW)

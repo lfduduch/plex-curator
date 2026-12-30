@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
 import socket
 import subprocess
@@ -9,6 +10,12 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+
+# Protect pythonw.exe / PyInstaller --windowed from None stdio streams
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 import httpx
 import pystray
@@ -85,9 +92,41 @@ def _startup_menu_label() -> str:
     return "Iniciar com o sistema"
 
 
-def _build_relaunch_command(host: str, port: int) -> list[str]:
+_WIN_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_WIN_SYNCHRONIZE = 0x00100000
+
+
+def _wait_for_pid_exit(pid: int, timeout_seconds: float = 10.0) -> None:
+    """Wait until a previous Plex Curator instance PID has fully exited."""
+    if pid <= 0 or pid == os.getpid():
+        return
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(_WIN_SYNCHRONIZE, False, int(pid))
+            if not handle:
+                return
+            try:
+                k32.WaitForSingleObject(handle, int(timeout_seconds * 1000))
+            finally:
+                k32.CloseHandle(handle)
+            return
+        except Exception:
+            pass
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.15)
+
+
+def _build_relaunch_command(host: str, port: int, wait_pid: int | None = None) -> list[str]:
     """Build the command to relaunch Plex Curator cleanly in tray / menu-bar mode."""
     extra = ["--host", host, "--port", str(port), "--minimized", "--wait-restart"]
+    if wait_pid:
+        extra.extend(["--wait-pid", str(wait_pid)])
     if is_frozen():
         if sys.platform == "darwin":
             bundle = get_macos_app_bundle_path()
@@ -99,6 +138,54 @@ def _build_relaunch_command(host: str, port: int) -> list[str]:
     runner = pythonw if (os.name == "nt" and pythonw.exists()) else exe
     script = Path(__file__).resolve()
     return [str(runner), str(script), *extra]
+
+
+def _spawn_relaunch_process(cmd: list[str], cwd: str) -> subprocess.Popen:
+    """
+    Spawn the replacement Plex Curator process fully detached from the exiting parent
+    (closed handles, DEVNULL stdio, clean env, and Windows DETACHED_PROCESS + job breakaway).
+    """
+    env = os.environ.copy()
+    env.pop("_MEIPASS2", None)
+
+    base_kwargs: dict = {
+        "cwd": cwd,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        # Note: DETACHED_PROCESS and CREATE_NO_WINDOW are mutually exclusive in Win32 CreateProcessW.
+        base_flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        # Try breaking away from any parent Job Object first; fall back cleanly if disallowed
+        try:
+            return subprocess.Popen(
+                cmd,
+                creationflags=base_flags | _WIN_CREATE_BREAKAWAY_FROM_JOB,
+                **base_kwargs,
+            )
+        except OSError:
+            return subprocess.Popen(
+                cmd,
+                creationflags=base_flags,
+                **base_kwargs,
+            )
+
+    return subprocess.Popen(cmd, start_new_session=True, **base_kwargs)
+
+
+def _shutdown_uvicorn_cleanly(server: uvicorn.Server, server_thread: threading.Thread) -> None:
+    """Stop Uvicorn promptly so port 8765 is released even if browser keep-alive sockets are open."""
+    server.should_exit = True
+    server_thread.join(timeout=1.5)
+    if server_thread.is_alive():
+        server.force_exit = True
+        server_thread.join(timeout=2.5)
 
 
 def main() -> None:
@@ -115,12 +202,21 @@ def main() -> None:
         action="store_true",
         help="Wait briefly for a previous instance to release the port before binding",
     )
+    parser.add_argument(
+        "--wait-pid",
+        type=int,
+        default=0,
+        help="Wait for this previous process ID to exit before binding",
+    )
     args = parser.parse_args()
 
     url = f"http://{args.host}:{args.port}"
 
+    if args.wait_pid:
+        _wait_for_pid_exit(args.wait_pid, timeout_seconds=10.0)
+
     if args.wait_restart:
-        for _ in range(40):
+        for _ in range(60):
             if not _is_port_open(args.host, args.port):
                 break
             time.sleep(0.25)
@@ -137,6 +233,7 @@ def main() -> None:
         port=args.port,
         reload=False,
         log_config=None,  # Safe when running under pythonw / PyInstaller --noconsole
+        timeout_graceful_shutdown=2,
     )
     server = uvicorn.Server(server_config)
     server_thread = threading.Thread(target=server.run, daemon=True)
@@ -272,32 +369,25 @@ def main() -> None:
     stop_monitor.set()
     if exit_action["mode"] == "restart":
         _aria2_rpc_sync("aria2.saveSession")
-        server.should_exit = True
         orchestrator.embedded_engine.shutdown()
-        server_thread.join(timeout=4.0)
-        cmd = _build_relaunch_command(args.host, args.port)
-        popen_kwargs: dict = {
-            "cwd": str(get_install_dir() if is_frozen() else Path(__file__).resolve().parent),
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-        }
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = (
-                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            )
-        else:
-            popen_kwargs["start_new_session"] = True
+        _shutdown_uvicorn_cleanly(server, server_thread)
+        cmd = _build_relaunch_command(args.host, args.port, wait_pid=os.getpid())
+        cwd = str(get_install_dir() if is_frozen() else Path(__file__).resolve().parent)
         try:
-            subprocess.Popen(cmd, **popen_kwargs)
-        except Exception:
-            pass
+            _spawn_relaunch_process(cmd, cwd=cwd)
+        except Exception as exc:
+            try:
+                from backend.config import get_app_data_dir
+
+                log_file = get_app_data_dir() / "desktop_restart.log"
+                log_file.write_text(f"Restart failed: {exc!r}\ncmd={cmd!r}\n", encoding="utf-8")
+            except Exception:
+                pass
     else:
         _aria2_rpc_sync("aria2.saveSession")
         _aria2_rpc_sync("aria2.shutdown")
-        server.should_exit = True
         orchestrator.embedded_engine.shutdown()
-        server_thread.join(timeout=4.0)
+        _shutdown_uvicorn_cleanly(server, server_thread)
 
     os._exit(0)
 
